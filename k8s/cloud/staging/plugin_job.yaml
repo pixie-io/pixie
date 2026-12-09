@@ -6,6 +6,7 @@ metadata:
 spec:
   template:
     spec:
+      restartPolicy: OnFailure
       containers:
       - name: updater
         image: gcr.io/pixie-prod/cloud/plugin/load_db:0.0.1
