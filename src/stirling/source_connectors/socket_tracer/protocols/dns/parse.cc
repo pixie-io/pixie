@@ -269,10 +269,11 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Frame* result)
   if (!ParseMessage(*buf, &result->header, &records, &size)) {
     return ParseState::kInvalid;
   }
+  const bool is_root = result->header.num_queries > 0 && (*buf)[kHeaderSize] == 0;
   buf->remove_prefix(size);
 
-  // Only standard queries are traced.
-  if ((result->header.flags & kOpcodeMask) != 0) {
+  // Only standard queries are traced, and none about the root name.
+  if ((result->header.flags & kOpcodeMask) != 0 || is_root) {
     return ParseState::kIgnored;
   }
   result->AddRecords(std::move(records));

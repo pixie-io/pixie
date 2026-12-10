@@ -637,6 +637,25 @@ ParseState ParseResponse(std::string_view msg, std::deque<Frame>* frames) {
   return parse_result.state;
 }
 
+TEST_F(DNSParserTest, RootNameQuestionsAreSkippedAlone) {
+  const std::string question = Name("") + U16(48) + U16(1);
+  const std::string query = Header(0x5678, 0x0010, 1, 0) + question + Bytes(kAQueryHex);
+  const std::string resp = Header(0x5678, 0x8410, 1, 1) + question +
+                           RR(Name(""), 48, "\x01\x01\x03\x08") + Bytes(kARespHex);
+
+  absl::flat_hash_map<stream_id_t, std::deque<Frame>> frames;
+  ParseResult<stream_id_t> parse_result =
+      ParseFramesLoop(message_type_t::kRequest, std::string_view(query), &frames);
+  ASSERT_EQ(parse_result.state, ParseState::kSuccess);
+  ASSERT_EQ(frames.begin()->second.size(), 1);
+  EXPECT_EQ(frames.begin()->second[0].header.txid, 0x2345);
+
+  std::deque<Frame> resp_frames;
+  ASSERT_EQ(ParseResponse(resp, &resp_frames), ParseState::kSuccess);
+  ASSERT_EQ(resp_frames.size(), 1);
+  EXPECT_EQ(resp_frames[0].header.txid, 0x2345);
+}
+
 std::string Question() { return Name("a.example.com") + U16(1) + U16(1); }
 // A compression pointer to the name of the question.
 constexpr std::string_view kQuestionName("\xc0\x0c", 2);
