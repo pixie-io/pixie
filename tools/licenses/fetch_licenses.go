@@ -53,7 +53,6 @@ var remapRepos = map[string]string{
 	"pixie-io/bcc":          "iovisor/bcc",
 	"pixie-io/bpftrace":     "iovisor/bpftrace",
 	"pixie-io/cpplint":      "cpplint/cpplint",
-	"pixie-io/dnsparser":    "packetzero/dnsparser",
 	"pixie-io/ELFIO":        "serge1/ELFIO",
 	"pixie-io/grpc":         "grpc/grpc",
 	"pixie-io/jattach":      "apangin/jattach",
