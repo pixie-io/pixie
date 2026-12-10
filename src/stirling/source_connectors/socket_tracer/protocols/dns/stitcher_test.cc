@@ -112,6 +112,27 @@ TEST(DnsStitcherTest, RecordOutput) {
   EXPECT_EQ(record.resp.msg, R"({"answers":[{"name":"pixie.ai","type":"A","addr":"1.2.3.4"}]})");
 }
 
+TEST(DnsStitcherTest, PTRRecordOutput) {
+  std::deque<Frame> req_frames;
+  std::deque<Frame> resp_frames;
+
+  Frame req_frame = CreateReqFrame(1, 0);
+  req_frame.AddRecords({DNSRecord{"4.3.2.1.in-addr.arpa", "", {}, "PTR", ""}});
+  req_frames.push_back(req_frame);
+  resp_frames.push_back(
+      CreateRespFrame(2, 0, {DNSRecord{"4.3.2.1.in-addr.arpa", "", {}, "PTR", "pixie.ai"}}));
+
+  RecordsWithErrorCount<Record> result =
+      StitchFrames(&req_frames, &resp_frames, FLAGS_include_respless_dns_requests);
+  EXPECT_EQ(result.error_count, 0);
+  ASSERT_EQ(result.records.size(), 1);
+
+  Record& record = result.records.front();
+  EXPECT_EQ(record.req.query, R"({"queries":[{"name":"4.3.2.1.in-addr.arpa","type":"PTR"}]})");
+  EXPECT_EQ(record.resp.msg,
+            R"({"answers":[{"name":"4.3.2.1.in-addr.arpa","type":"PTR","ptr":"pixie.ai"}]})");
+}
+
 TEST(DnsStitcherTest, OutOfOrderMatching) {
   std::deque<Frame> req_frames;
   std::deque<Frame> resp_frames;
