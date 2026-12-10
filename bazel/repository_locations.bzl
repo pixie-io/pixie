@@ -189,11 +189,6 @@ REPOSITORY_LOCATIONS = dict(
         strip_prefix = "opentelemetry-proto-1.3.2",
         sha256 = "c069c0d96137cf005d34411fa67dd3b6f1f8c64af1e7fb2fe0089a41c425acd7",
     ),
-    com_github_packetzero_dnsparser = dict(
-        sha256 = "bdf6c7f56f33725c1c32e672a4779576fb639dd2df565115778eb6be48296431",
-        strip_prefix = "dnsparser-77398ffc200765db1cea9000d9f550ea99a29f7b",
-        urls = ["https://github.com/pixie-io/dnsparser/archive/77398ffc200765db1cea9000d9f550ea99a29f7b.tar.gz"],
-    ),
     com_github_pgcodekeeper_pgcodekeeper = dict(
         urls = ["https://github.com/pgcodekeeper/pgcodekeeper/archive/refs/tags/v5.11.3.tar.gz"],
         strip_prefix = "pgcodekeeper-5.11.3",

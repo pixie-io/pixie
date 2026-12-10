@@ -86,11 +86,18 @@ constexpr int kRcodeWidth = 4;
 struct DNSRecord {
   std::string name;
 
-  // cname and addr are mutually exclusive.
-  // Either a record provdes a cname (an alias to another record), or it resolves the address.
+  // cname, addr and ptr are mutually exclusive.
+  // A record provides a cname (an alias to another record), resolves the address,
+  // or provides a ptr (the name of an address).
   // TODO(oazizi): Consider using std::variant.
   std::string cname;
   InetAddr addr;
+
+  // The name of the record type, where the type is not given by cname or addr.
+  // Empty for A, AAAA and CNAME records.
+  std::string type;
+
+  std::string ptr;
 };
 
 struct Frame : public FrameBase {
@@ -100,7 +107,8 @@ struct Frame : public FrameBase {
 
   void AddRecords(std::vector<DNSRecord>&& records) {
     for (const auto& r : records) {
-      records_size_ += r.name.size() + r.cname.size() + sizeof(r.addr);
+      records_size_ +=
+          r.name.size() + r.cname.size() + sizeof(r.addr) + r.type.size() + r.ptr.size();
     }
     records_ = std::move(records);
   }
