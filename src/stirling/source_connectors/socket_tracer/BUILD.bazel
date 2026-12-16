@@ -81,6 +81,22 @@ pl_cc_test(
 )
 
 pl_cc_test(
+    name = "uprobe_manager_test",
+    srcs = ["uprobe_manager_test.cc"],
+    data = [
+        "//src/stirling/testing/demo_apps/go_grpc_tls_pl/server:golang_1_24_grpc_tls_server_binary",
+    ],
+    deps = [
+        ":cc_library",
+        "//src/common/fs:cc_library",
+        "//src/common/system:cc_library",
+        "//src/stirling/obj_tools:cc_library",
+        "//src/stirling/utils:cc_library",
+        "@com_github_serge1_elfio//:elfio",
+    ],
+)
+
+pl_cc_test(
     name = "data_stream_test",
     srcs = ["data_stream_test.cc"],
     deps = [
