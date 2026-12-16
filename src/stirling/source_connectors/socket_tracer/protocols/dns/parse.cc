@@ -20,9 +20,14 @@
 
 #include <arpa/inet.h>
 #include <dnsparser/include/dnsparser.h>
+
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "src/common/base/byte_utils.h"
 #include "src/common/base/inet_utils.h"
@@ -39,14 +44,21 @@ namespace dns {
 class PxDnsParserListener : public DnsParserListener {
  public:
   void onDnsRec(std::string name, in_addr addr) override {
-    records_.emplace_back(DNSRecord{std::move(name), "", {InetAddrFamily::kIPv4, addr}});
+    records_.push_back(DNSRecord{std::move(name), "", {InetAddrFamily::kIPv4, addr}, "", ""});
   }
   void onDnsRec(std::string name, in6_addr addr) override {
-    records_.emplace_back(DNSRecord{std::move(name), "", {InetAddrFamily::kIPv6, addr}});
+    records_.push_back(DNSRecord{std::move(name), "", {InetAddrFamily::kIPv6, addr}, "", ""});
   }
   void onDnsRec(std::string name, std::string cname) override {
-    records_.emplace_back(DNSRecord{std::move(name), std::move(cname), {}});
+    records_.push_back(DNSRecord{std::move(name), std::move(cname), {}, "", ""});
   }
+  void onDnsPtr(std::string name, std::string ptr) override {
+    records_.push_back(DNSRecord{std::move(name), "", {}, "PTR", std::move(ptr)});
+  }
+  void onDnsQuery(std::string name, uint16_t qtype) override {
+    records_.push_back(DNSRecord{std::move(name), "", {}, DnsParser::typeName(qtype), ""});
+  }
+  void onDnsReserve(size_t count) override { records_.reserve(count); }
 
   std::vector<DNSRecord> records_;
 };
@@ -56,31 +68,31 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Frame* result)
 
   PxDnsParserListener response_handler;
   std::unique_ptr<DnsParser> parser = DnsParserNew(&response_handler);
-  int retval = parser->parse(buf->data(), buf->length());
-  if (retval == -1) {
+  size_t consumed = 0;
+  if (!parser->parse(buf->data(), buf->length(), &consumed)) {
     return ParseState::kInvalid;
   }
 
-  // DnsParser ensures there is a complete header.
-  CTX_DCHECK_GT(buf->size(), sizeof(DNSHeader));
+  // DnsParser ensures there is a complete 12-byte DNS header.
+  static_assert(sizeof(DNSHeader) == 12);
+  CTX_DCHECK_GE(buf->size(), sizeof(DNSHeader));
   BinaryDecoder decoder(*buf);
-  result->header.txid = decoder.ExtractBEInt<uint16_t>().ValueOr(0xffff);
-  result->header.flags = decoder.ExtractBEInt<uint16_t>().ValueOr(0xffff);
-  result->header.num_queries = decoder.ExtractBEInt<uint16_t>().ValueOr(0xffff);
-  result->header.num_answers = decoder.ExtractBEInt<uint16_t>().ValueOr(0xffff);
-  result->header.num_auth = decoder.ExtractBEInt<uint16_t>().ValueOr(0xffff);
-  result->header.num_addl = decoder.ExtractBEInt<uint16_t>().ValueOr(0xffff);
+  result->header.txid = decoder.ExtractBEInt<uint16_t>().ValueOr(0);
+  result->header.flags = decoder.ExtractBEInt<uint16_t>().ValueOr(0);
+  result->header.num_queries = decoder.ExtractBEInt<uint16_t>().ValueOr(0);
+  result->header.num_answers = decoder.ExtractBEInt<uint16_t>().ValueOr(0);
+  result->header.num_auth = decoder.ExtractBEInt<uint16_t>().ValueOr(0);
+  result->header.num_addl = decoder.ExtractBEInt<uint16_t>().ValueOr(0);
 
-  // The ValueOr(0xffff) conditions should never trigger, since there are enough bytes.
-  CTX_DCHECK_NE(result->header.flags, 0xffff);
-  CTX_DCHECK_NE(result->header.num_queries, 0xffff);
-  CTX_DCHECK_NE(result->header.num_answers, 0xffff);
-  CTX_DCHECK_NE(result->header.num_auth, 0xffff);
-  CTX_DCHECK_NE(result->header.num_addl, 0xffff);
+  const bool is_root = result->header.num_queries > 0 && (*buf)[sizeof(DNSHeader)] == 0;
+  buf->remove_prefix(consumed);
+
+  // Only standard queries are traced, and none about the root name.
+  if (EXTRACT_DNS_FLAG(result->header.flags, kOpcodePos, kOpcodeWidth) != 0 || is_root) {
+    return ParseState::kIgnored;
+  }
 
   result->AddRecords(std::move(response_handler.records_));
-  buf->remove_prefix(buf->length());
-
   return ParseState::kSuccess;
 }
 }  // namespace dns

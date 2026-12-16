@@ -82,7 +82,7 @@ TEST(DnsStitcherTest, RecordOutput) {
   ip_addr.addr = addr_tmp;
 
   std::vector<DNSRecord> dns_records;
-  dns_records.push_back(DNSRecord{"pixie.ai", "", ip_addr});
+  dns_records.push_back(DNSRecord{"pixie.ai", "", ip_addr, "", ""});
 
   int t = 0;
   Frame req0_frame = CreateReqFrame(++t, 0);
@@ -110,6 +110,27 @@ TEST(DnsStitcherTest, RecordOutput) {
             R"({"txid":0,"qr":1,"opcode":0,"aa":0,"tc":0,"rd":1,"ra":1,"ad":0,"cd":0,"rcode":0,)"
             R"("num_queries":1,"num_answers":1,"num_auth":0,"num_addl":0})");
   EXPECT_EQ(record.resp.msg, R"({"answers":[{"name":"pixie.ai","type":"A","addr":"1.2.3.4"}]})");
+}
+
+TEST(DnsStitcherTest, PTRRecordOutput) {
+  std::deque<Frame> req_frames;
+  std::deque<Frame> resp_frames;
+
+  Frame req_frame = CreateReqFrame(1, 0);
+  req_frame.AddRecords({DNSRecord{"4.3.2.1.in-addr.arpa", "", {}, "PTR", ""}});
+  req_frames.push_back(req_frame);
+  resp_frames.push_back(
+      CreateRespFrame(2, 0, {DNSRecord{"4.3.2.1.in-addr.arpa", "", {}, "PTR", "pixie.ai"}}));
+
+  RecordsWithErrorCount<Record> result =
+      StitchFrames(&req_frames, &resp_frames, FLAGS_include_respless_dns_requests);
+  EXPECT_EQ(result.error_count, 0);
+  ASSERT_EQ(result.records.size(), 1);
+
+  Record& record = result.records.front();
+  EXPECT_EQ(record.req.query, R"({"queries":[{"name":"4.3.2.1.in-addr.arpa","type":"PTR"}]})");
+  EXPECT_EQ(record.resp.msg,
+            R"({"answers":[{"name":"4.3.2.1.in-addr.arpa","type":"PTR","ptr":"pixie.ai"}]})");
 }
 
 TEST(DnsStitcherTest, OutOfOrderMatching) {
