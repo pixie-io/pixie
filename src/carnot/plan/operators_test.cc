@@ -445,6 +445,36 @@ TEST_F(OperatorTest, output_relation_union_out_of_range) {
   EXPECT_EQ(rel.msg(), "Missing column 1 of input 1 in UnionOperator");
 }
 
+TEST_F(OperatorTest, clickhouse_operators_insecure_flag) {
+  planpb::Operator src_pb;
+  src_pb.set_op_type(planpb::CLICKHOUSE_SOURCE_OPERATOR);
+  src_pb.mutable_clickhouse_source_op()->set_host("ch");
+  auto src_default = Operator::FromProto(src_pb, 1);
+  ASSERT_NE(src_default, nullptr);
+  EXPECT_FALSE(static_cast<ClickHouseSourceOperator*>(src_default.get())->insecure());
+
+  src_pb.mutable_clickhouse_source_op()->set_insecure(true);
+  auto src_insecure = Operator::FromProto(src_pb, 2);
+  ASSERT_NE(src_insecure, nullptr);
+  EXPECT_TRUE(static_cast<ClickHouseSourceOperator*>(src_insecure.get())->insecure());
+
+  planpb::Operator sink_pb;
+  sink_pb.set_op_type(planpb::CLICKHOUSE_EXPORT_SINK_OPERATOR);
+  sink_pb.mutable_clickhouse_sink_op()->set_table_name("t");
+  auto sink_default = Operator::FromProto(sink_pb, 3);
+  ASSERT_NE(sink_default, nullptr);
+  EXPECT_FALSE(static_cast<ClickHouseExportSinkOperator*>(sink_default.get())
+                   ->clickhouse_config()
+                   .insecure());
+
+  sink_pb.mutable_clickhouse_sink_op()->mutable_clickhouse_config()->set_insecure(true);
+  auto sink_insecure = Operator::FromProto(sink_pb, 4);
+  ASSERT_NE(sink_insecure, nullptr);
+  EXPECT_TRUE(static_cast<ClickHouseExportSinkOperator*>(sink_insecure.get())
+                  ->clickhouse_config()
+                  .insecure());
+}
+
 }  // namespace plan
 }  // namespace carnot
 }  // namespace px
