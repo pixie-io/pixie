@@ -230,9 +230,9 @@ REPOSITORY_LOCATIONS = dict(
         sha256 = "65ea6ddda98f4274f5c10fb3e07b2269ccdd1e5cbb227be6a2fd78b8f382c976",
     ),
     com_github_uriparser_uriparser = dict(
-        urls = ["https://github.com/uriparser/uriparser/releases/download/uriparser-0.9.6/uriparser-0.9.6.tar.gz"],
-        sha256 = "10e6f90d359c1087c45f907f95e527a8aca84422251081d1533231e031a084ff",
-        strip_prefix = "uriparser-0.9.6",
+        urls = ["https://github.com/uriparser/uriparser/releases/download/uriparser-0.9.9/uriparser-0.9.9.tar.gz"],
+        sha256 = "f83c1bacf030b333bfdd8e931ddc9735bdb266328b50b960a4e50f1ed6432a38",
+        strip_prefix = "uriparser-0.9.9",
     ),
     com_github_vinzenz_libpypa = dict(
         sha256 = "a2425b4336d4dea21124b87ce51fa6f67c212f4b5b1496af4fae7cba73724efc",
