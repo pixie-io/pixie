@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <chrono>
 #include <ctime>
 #include <functional>
 #include <iomanip>
@@ -326,6 +327,97 @@ TEST_F(StirlingTest, no_data_callback_defined) {
   std::thread run_thread = std::thread(&Stirling::Run, stirling_.get());
   ASSERT_TRUE(run_thread.joinable());
   run_thread.join();
+}
+
+TEST_F(StirlingTest, register_and_immediate_remove_tracepoint) {
+  for (int iter = 0; iter < 10; ++iter) {
+    sole::uuid trace_id = sole::uuid4();
+    auto program = std::make_unique<dynamic_tracing::ir::logical::TracepointDeployment>();
+    program->add_tracepoints();
+    stirling_->RegisterTracepoint(trace_id, std::move(program));
+    ASSERT_OK(stirling_->RemoveTracepoint(trace_id));
+
+    StatusOr<stirlingpb::Publish> s;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      s = stirling_->GetTracepointInfo(trace_id);
+      if (s.code() == px::statuspb::Code::NOT_FOUND) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    EXPECT_EQ(s.code(), px::statuspb::Code::NOT_FOUND);
+  }
+}
+
+TEST_F(StirlingTest, reuse_tracepoint_uuid_after_immediate_remove) {
+  for (int iter = 0; iter < 10; ++iter) {
+    sole::uuid trace_id = sole::uuid4();
+
+    // Generation 1: empty deployment (would produce "Nothing defined..." if not cancelled).
+    auto prog_gen1 = std::make_unique<dynamic_tracing::ir::logical::TracepointDeployment>();
+    stirling_->RegisterTracepoint(trace_id, std::move(prog_gen1));
+    ASSERT_OK(stirling_->RemoveTracepoint(trace_id));
+
+    // Generation 2: immediately reuse the same UUID with a distinct deployment (2 tracepoints ->
+    // "Only one Tracepoint is currently supported."). Neither gen 1's Destroy nor gen 1's Deploy
+    // may erase or overwrite gen 2's status.
+    auto prog_gen2 = std::make_unique<dynamic_tracing::ir::logical::TracepointDeployment>();
+    prog_gen2->add_tracepoints();
+    prog_gen2->add_tracepoints();
+    stirling_->RegisterTracepoint(trace_id, std::move(prog_gen2));
+
+    StatusOr<stirlingpb::Publish> s;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      s = stirling_->GetTracepointInfo(trace_id);
+      if (s.code() != px::statuspb::Code::RESOURCE_UNAVAILABLE) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    EXPECT_EQ(s.code(), px::statuspb::Code::INTERNAL);
+    EXPECT_EQ(s.msg(), "Only one Tracepoint is currently supported.");
+
+    ASSERT_OK(stirling_->RemoveTracepoint(trace_id));
+    do {
+      s = stirling_->GetTracepointInfo(trace_id);
+      if (s.code() == px::statuspb::Code::NOT_FOUND) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    EXPECT_EQ(s.code(), px::statuspb::Code::NOT_FOUND);
+  }
+}
+
+TEST_F(StirlingTest, immediate_stop_and_destroy_drains_dynamic_trace_threads) {
+  for (int iter = 0; iter < 5; ++iter) {
+    // Case 1: explicit Stop() immediately followed by destruction while detached ops are starting.
+    {
+      auto stirling = Stirling::Create(std::make_unique<SourceRegistry>());
+      for (int i = 0; i < 4; ++i) {
+        sole::uuid trace_id = sole::uuid4();
+        auto program = std::make_unique<dynamic_tracing::ir::logical::TracepointDeployment>();
+        program->add_tracepoints();
+        stirling->RegisterTracepoint(trace_id, std::move(program));
+        ASSERT_OK(stirling->RemoveTracepoint(trace_id));
+      }
+      stirling->Stop();
+    }
+
+    // Case 2: direct ~StirlingImpl() destruction without prior Stop().
+    {
+      auto stirling = Stirling::Create(std::make_unique<SourceRegistry>());
+      sole::uuid trace_id = sole::uuid4();
+      auto program = std::make_unique<dynamic_tracing::ir::logical::TracepointDeployment>();
+      program->add_tracepoints();
+      stirling->RegisterTracepoint(trace_id, std::move(program));
+      ASSERT_OK(stirling->RemoveTracepoint(trace_id));
+    }
+  }
 }
 
 }  // namespace stirling

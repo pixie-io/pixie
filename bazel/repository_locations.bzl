@@ -142,10 +142,11 @@ REPOSITORY_LOCATIONS = dict(
         ],
     ),
     com_github_iovisor_bpftrace = dict(
-        sha256 = "92138b530a222efbe7506b337b91694f994d2bee1723263cb740766297be2156",
-        strip_prefix = "bpftrace-460adf093c226a3013ff389cf9a2d84834018b9b",
+        sha256 = "21157403094d6ac32be97b8779718f1a5403ce4f4a8ac0520c796cd1ccd691a8",
+        strip_prefix = "bpftrace-fb1f977358eaaaf4b9a920c7ba03ab2130d4ad02",
         urls = [
-            "https://github.com/pixie-io/bpftrace/archive/460adf093c226a3013ff389cf9a2d84834018b9b.tar.gz",
+            "https://github.com/pixie-io/bpftrace/archive/fb1f977358eaaaf4b9a920c7ba03ab2130d4ad02.tar.gz",
+            "https://github.com/entlein/bpftrace/archive/fb1f977358eaaaf4b9a920c7ba03ab2130d4ad02.tar.gz",
         ],
     ),
     com_github_jupp0r_prometheus_cpp = dict(

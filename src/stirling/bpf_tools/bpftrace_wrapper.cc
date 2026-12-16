@@ -46,6 +46,8 @@ namespace bpf_tools {
 using ::bpftrace::Driver;
 using ::bpftrace::ast::Printer;
 
+ABSL_CONST_INIT absl::Mutex BPFTraceWrapper::compilation_mutex_(absl::kConstInit);
+
 std::string DumpDriver(const Driver& driver) {
   std::ostringstream oss;
 
@@ -153,7 +155,7 @@ Status BPFTraceWrapper::Compile(std::string_view script, const std::vector<std::
   // multiple simultaneous compiles may not be safe. For now, introduce a lock for safety.
   // TODO(oazizi): Update BPFTrace repo to avoid use of global state if possible.
 
-  const std::lock_guard<std::mutex> lock(compilation_mutex_);
+  absl::MutexLock lock(&compilation_mutex_);
 
   // Some functions below return errors, while others success as positive numbers.
   // For readability, use two separate variables for the two models.
@@ -262,9 +264,16 @@ Status BPFTraceWrapper::Deploy(const PrintfCallback& printf_callback) {
     bpftrace_.printf_callback_ = printf_callback;
   }
 
-  int err = bpftrace_.deploy(bytecode_);
+  int err = 0;
+  std::string err_msg;
+  {
+    absl::MutexLock lock(&compilation_mutex_);
+    CerrRedirect cerr_redirect;
+    err = bpftrace_.deploy(bytecode_);
+    err_msg = cerr_redirect.GetString();
+  }
   if (err != 0) {
-    return error::Internal("Failed to run BPF code.");
+    return error::Internal("Failed to run BPF code: $0", err_msg);
   }
   return Status::OK();
 }
@@ -274,7 +283,7 @@ void BPFTraceWrapper::PollPerfBuffers(int timeout_ms) {
 }
 
 void BPFTraceWrapper::Stop() {
-  // There is no need to manually cleanup bpftrace_.
+  bpftrace_.attached_probes_.clear();
 }
 
 Status BPFTraceWrapper::CheckPrintfs() const {
