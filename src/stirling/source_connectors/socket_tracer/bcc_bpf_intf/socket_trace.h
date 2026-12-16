@@ -294,6 +294,16 @@ struct data_args_t {
 
   // For SSL_write_ex and SSL_read_ex
   size_t* ssl_ex_len;
+
+  // Opaque TLS session pointer (e.g. WOLFSSL*) and re-entrancy depth for nested wrappers
+  // (e.g. wolfSSL_send -> wolfSSL_write).
+  const void* ssl_ptr;
+  uint32_t ssl_call_depth;
+};
+
+struct wolfssl_fd_key_t {
+  uint64_t tgid;
+  uint64_t ssl_ptr;
 };
 
 struct close_args_t {

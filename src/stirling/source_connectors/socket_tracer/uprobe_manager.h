@@ -460,6 +460,104 @@ class UProbeManager {
       },
   });
 
+  // Probes for WolfSSL tracing.
+  inline static const auto kWolfSSLUProbes = MakeArray<bpf_tools::UProbeSpec>({
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_write",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_write",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_write",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_wolfSSL_write",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_read",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_read",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_read",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_wolfSSL_read",
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_send",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_write",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_send",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_wolfSSL_write",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_recv",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_read",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_recv",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_wolfSSL_read",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_write_ex",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_write_ex",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_write_ex",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_wolfSSL_write_ex",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_read_ex",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_read_ex",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_read_ex",
+          .attach_type = bpf_tools::BPFProbeAttachType::kReturn,
+          .probe_fn = "probe_ret_wolfSSL_read_ex",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_set_fd",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_set_fd",
+          .is_optional = true,
+      },
+      bpf_tools::UProbeSpec{
+          .binary_path = "",
+          .symbol = "wolfSSL_free",
+          .attach_type = bpf_tools::BPFProbeAttachType::kEntry,
+          .probe_fn = "probe_entry_wolfSSL_free",
+          .is_optional = true,
+      },
+  });
+
   /**
    * Deploys all available uprobe types (HTTP2, OpenSSL, etc.) on new processes.
    * @param pids The list of pids to analyze and instrument with uprobes, if appropriate.
@@ -529,7 +627,12 @@ class UProbeManager {
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not use OpenSSL; instead the return value will be zero.
    */
-  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid);
+  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib = nullptr);
+
+  /**
+   * Attaches the required probes for WolfSSL tracing to the specified PID, if it maps libwolfssl.
+   */
+  StatusOr<int> AttachWolfSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib = nullptr);
 
   /**
    * Attaches the required probes for OpenSSL tracing the executable of the specified PID.
@@ -612,6 +715,7 @@ class UProbeManager {
   std::unique_ptr<system::ProcParser> proc_parser_;
   ProcTracker proc_tracker_;
 
+  std::mutex upids_with_mmap_mutex_;
   absl::flat_hash_set<upid_t> upids_with_mmap_;
 
   // Count the number of times PIDsToRescanForUProbes() has been called.
@@ -626,6 +730,7 @@ class UProbeManager {
   // TODO(oazizi): How should these sets be cleaned up of old binaries, once they are deleted?
   //               Without clean-up, these could consume more-and-more memory.
   absl::flat_hash_set<std::string> openssl_probed_binaries_;
+  absl::flat_hash_set<std::string> wolfssl_probed_binaries_;
   absl::flat_hash_set<std::string> scanned_binaries_;
   absl::flat_hash_set<std::string> uprobe_opt_out_;
   absl::flat_hash_set<std::string> go_probed_binaries_;
@@ -643,6 +748,8 @@ class UProbeManager {
   std::unique_ptr<MapT<struct node_tlswrap_symaddrs_t>> node_tlswrap_symaddrs_map_;
   // Key is python gRPC module's md5 hash, value is the corresponding version enum's numeric value.
   std::unique_ptr<MapT<uint64_t>> grpc_c_versions_map_;
+  std::unique_ptr<WrappedBCCMap<struct wolfssl_fd_key_t, int32_t, /* user space managed */ false>>
+      wolfssl_fd_map_;
 
   const system::Config& syscfg_ = system::Config::GetInstance();
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();

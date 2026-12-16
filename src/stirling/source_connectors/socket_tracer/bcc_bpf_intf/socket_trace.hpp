@@ -179,3 +179,12 @@ template <typename H>
 H AbslHashValue(H h, const struct conn_id_t& key) {
   return H::combine(std::move(h), key.upid.tgid, key.upid.start_time_ticks, key.fd, key.tsid);
 }
+
+inline bool operator==(const struct wolfssl_fd_key_t& a, const struct wolfssl_fd_key_t& b) {
+  return a.tgid == b.tgid && a.ssl_ptr == b.ssl_ptr;
+}
+
+template <typename H>
+H AbslHashValue(H h, const struct wolfssl_fd_key_t& key) {
+  return H::combine(std::move(h), key.tgid, key.ssl_ptr);
+}
