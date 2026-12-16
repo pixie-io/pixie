@@ -28,7 +28,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <map>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "src/common/base/base.h"
 #include "src/common/base/utils.h"
@@ -67,6 +70,11 @@ using ::px::system::KernelVersion;
 using ::px::system::KernelVersionOrder;
 using ::px::system::ProcPidRootPath;
 
+std::string ProbedBinaryKey(const std::filesystem::path& binary) {
+  PX_ASSIGN_OR(const struct stat st, fs::Stat(binary), return binary.string());
+  return absl::StrCat(st.st_dev, ":", st.st_ino);
+}
+
 constexpr std::string_view kUprobeSkippedMessage =
     "binary filename '$0' contained in uprobe opt out list, skipping.";
 
@@ -95,6 +103,7 @@ void UProbeManager::Init(bool disable_go_tls_tracing, bool enable_http2_tracing,
 
 void UProbeManager::NotifyMMapEvent(upid_t upid) {
   if (FLAGS_stirling_rescan_for_dlopen) {
+    const std::lock_guard<std::mutex> lock(upids_with_mmap_mutex_);
     upids_with_mmap_.insert(upid);
   }
 }
@@ -174,8 +183,8 @@ Status UProbeManager::UpdateOpenSSLSymAddrs(obj_tools::RawFptrManager* fptr_mana
   return Status::OK();
 }
 
-Status UProbeManager::UpdateGoCommonSymAddrs(ElfReader* elf_reader, GoOffsetLocator* offset_locator,
-                                             const std::vector<int32_t>& pids) {
+StatusOr<struct go_common_symaddrs_t> UProbeManager::UpdateGoCommonSymAddrs(
+    ElfReader* elf_reader, GoOffsetLocator* offset_locator, const std::vector<int32_t>& pids) {
   PX_ASSIGN_OR_RETURN(struct go_common_symaddrs_t symaddrs,
                       GoCommonSymAddrs(elf_reader, offset_locator));
 
@@ -183,11 +192,11 @@ Status UProbeManager::UpdateGoCommonSymAddrs(ElfReader* elf_reader, GoOffsetLoca
     PX_RETURN_IF_ERROR(go_common_symaddrs_map_->SetValue(pid, symaddrs));
   }
 
-  return Status::OK();
+  return symaddrs;
 }
 
-Status UProbeManager::UpdateGoHTTP2SymAddrs(ElfReader* elf_reader, GoOffsetLocator* offset_locator,
-                                            const std::vector<int32_t>& pids) {
+StatusOr<struct go_http2_symaddrs_t> UProbeManager::UpdateGoHTTP2SymAddrs(
+    ElfReader* elf_reader, GoOffsetLocator* offset_locator, const std::vector<int32_t>& pids) {
   PX_ASSIGN_OR_RETURN(struct go_http2_symaddrs_t symaddrs,
                       GoHTTP2SymAddrs(elf_reader, offset_locator));
 
@@ -195,26 +204,26 @@ Status UProbeManager::UpdateGoHTTP2SymAddrs(ElfReader* elf_reader, GoOffsetLocat
     PX_RETURN_IF_ERROR(go_http2_symaddrs_map_->SetValue(pid, symaddrs));
   }
 
-  return Status::OK();
+  return symaddrs;
 }
 
-Status UProbeManager::UpdateGoTLSSymAddrs(GoOffsetLocator* offset_locator,
-                                          const std::vector<int32_t>& pids) {
+StatusOr<struct go_tls_symaddrs_t> UProbeManager::UpdateGoTLSSymAddrs(
+    GoOffsetLocator* offset_locator, const std::vector<int32_t>& pids) {
   PX_ASSIGN_OR_RETURN(struct go_tls_symaddrs_t symaddrs, GoTLSSymAddrs(offset_locator));
 
   for (auto& pid : pids) {
     PX_RETURN_IF_ERROR(go_tls_symaddrs_map_->SetValue(pid, symaddrs));
   }
 
-  return Status::OK();
+  return symaddrs;
 }
 
-Status UProbeManager::UpdateNodeTLSWrapSymAddrs(int32_t pid, const std::filesystem::path& node_exe,
-                                                const SemVer& ver) {
+StatusOr<struct node_tlswrap_symaddrs_t> UProbeManager::UpdateNodeTLSWrapSymAddrs(
+    int32_t pid, const std::filesystem::path& node_exe, const SemVer& ver) {
   PX_ASSIGN_OR_RETURN(struct node_tlswrap_symaddrs_t symbol_offsets,
                       NodeTLSWrapSymAddrs(node_exe, ver));
   PX_RETURN_IF_ERROR(node_tlswrap_symaddrs_map_->SetValue(pid, symbol_offsets));
-  return Status::OK();
+  return symbol_offsets;
 }
 
 enum class HostPathForPIDPathSearchType { kSearchTypeEndsWith, kSearchTypeContains };
@@ -369,7 +378,8 @@ std::string ProbeFuncForSocketAccessMethod(std::string_view probe_fn,
 
 // Return error if something unexpected occurs.
 // Return 0 if nothing unexpected, but there is nothing to deploy (e.g. no OpenSSL detected).
-StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid) {
+StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib) {
+  int uprobe_count = 0;
   for (auto ssl_library_match : kLibSSLMatchers) {
     const auto libssl = ssl_library_match.libssl;
     const auto libcrypto = ssl_library_match.libcrypto;
@@ -398,33 +408,39 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid) {
       return error::Internal("libcrypto not found [path = $0]", container_libcrypto.string());
     }
 
+    if (matched_lib != nullptr) {
+      *matched_lib = true;
+    }
+
     if (libssl == kLibNettyTcnativePrefix) {
       auto fptr_manager = std::make_unique<obj_tools::RawFptrManager>(container_libcrypto);
 
       PX_RETURN_IF_ERROR(UpdateOpenSSLSymAddrs(fptr_manager.get(), container_libcrypto, pid));
     }
 
-    // Only try probing .so files that we haven't already set probes on.
-    auto result = openssl_probed_binaries_.insert(container_libssl);
-    if (!result.second) {
-      return 0;
+    auto ssl_source = SSLSourceFromLib(libssl);
+    // Optimistically update the SSL lib source for every PID mapping libssl (even if the .so
+    // inode already had uprobes attached on an earlier PID), since the probes can trigger before
+    // the BPF map is updated. This value is cleaned up when the upid terminates.
+    PX_UNUSED(openssl_source_map_->SetValue(pid, ssl_source));
+
+    // Only try probing .so files whose inode we haven't already set probes on.
+    const std::string binary_key = ProbedBinaryKey(container_libssl);
+    if (openssl_probed_binaries_.contains(binary_key)) {
+      continue;
     }
 
-    auto ssl_source = SSLSourceFromLib(libssl);
-    // Optimisitcally update the SSL lib source since the probes can trigger
-    // before the BPF map is updated. This value is cleaned up when the upid is
-    // terminated, so if attachment fails it will be deleted prior to the pid being
-    // reused.
-    PX_UNUSED(openssl_source_map_->SetValue(pid, ssl_source));
     for (auto spec : kOpenSSLUProbes) {
       spec.binary_path = container_libssl.string();
       spec.probe_fn =
           ProbeFuncForSocketAccessMethod(spec.probe_fn, ssl_library_match.socket_fd_access);
 
       PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
+      ++uprobe_count;
     }
+    openssl_probed_binaries_.insert(binary_key);
   }
-  return kOpenSSLUProbes.size();
+  return uprobe_count;
 }
 
 namespace {
@@ -460,27 +476,55 @@ StatusOr<std::array<UProbeTmpl, 6>> UProbeManager::GetNodeOpensslUProbeTmpls(con
 StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnStaticBinary(
     const uint32_t pid, const std::filesystem::path& proc_exe) {
   const auto host_proc_exe = ProcPidRootPath(pid, proc_exe);
-
-  PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
-  auto statusor = elf_reader->SearchTheOnlySymbol("SSL_write");
-
-  if (error::IsNotFound(statusor.status())) {
+  if (!fs::Exists(host_proc_exe)) {
     return 0;
   }
-  PX_RETURN_IF_ERROR(statusor);
+
+  const std::string binary_key = ProbedBinaryKey(host_proc_exe);
+  auto cached_it = static_tls_binaries_.find(binary_key);
+  if (cached_it != static_tls_binaries_.end()) {
+    if (cached_it->second) {
+      PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
+    }
+    return 0;
+  }
+
+  PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
+  auto syms_or = elf_reader->ListFuncSymbols("SSL_write", obj_tools::SymbolMatchType::kExact);
+  if (error::IsNotFound(syms_or.status())) {
+    static_tls_binaries_.emplace(binary_key, false);
+    return 0;
+  }
+  PX_RETURN_IF_ERROR(syms_or);
+
+  // Ignore undefined dynamic import entries (SHN_UNDEF: address == 0 or size == 0), such as
+  // executables dynamically linked against libssl that expose SSL_write in .dynsym.
+  const bool has_defined_ssl_write = std::any_of(
+      syms_or.ValueOrDie().begin(), syms_or.ValueOrDie().end(),
+      [](const ElfReader::SymbolInfo& sym) { return sym.address != 0 && sym.size > 0; });
+  if (!has_defined_ssl_write) {
+    static_tls_binaries_.emplace(binary_key, false);
+    return 0;
+  }
 
   for (auto spec : kOpenSSLUProbes) {
     spec.binary_path = host_proc_exe.string();
     spec.probe_fn = absl::StrCat(spec.probe_fn, "_syscall_fd_access");
     PX_RETURN_IF_ERROR(LogAndAttachUProbe(spec));
   }
+  static_tls_binaries_.emplace(binary_key, true);
+  PX_UNUSED(openssl_source_map_->SetValue(pid, kStaticallyLinkedSource));
   return kOpenSSLUProbes.size();
 }
 
 StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
-                                                        const std::filesystem::path& proc_exe) {
+                                                        const std::filesystem::path& proc_exe,
+                                                        bool* matched_node) {
   if (DetectApplication(proc_exe) != Application::kNode) {
     return 0;
+  }
+  if (matched_node != nullptr) {
+    *matched_node = true;
   }
 
   const std::string exe_cmdline = proc_parser_->GetPIDCmdline(pid);
@@ -491,15 +535,21 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
     return 0;
   }
   const auto host_proc_exe = ProcPidRootPath(pid, proc_exe);
+  if (!fs::Exists(host_proc_exe)) {
+    return 0;
+  }
 
-  const auto [_, inserted] = nodejs_binaries_.insert(host_proc_exe.string());
-  if (!inserted) {
-    // This is not a new binary, so nothing more to do.
+  const std::string binary_key = ProbedBinaryKey(host_proc_exe);
+  auto cached_it = nodejs_binaries_.find(binary_key);
+  if (cached_it != nodejs_binaries_.end()) {
+    PX_RETURN_IF_ERROR(node_tlswrap_symaddrs_map_->SetValue(pid, cached_it->second));
+    PX_UNUSED(openssl_source_map_->SetValue(pid, kNodeJSSource));
     return 0;
   }
 
   PX_ASSIGN_OR_RETURN(const SemVer ver, GetNodeVersion(pid, proc_exe));
-  PX_RETURN_IF_ERROR(UpdateNodeTLSWrapSymAddrs(pid, host_proc_exe, ver));
+  PX_ASSIGN_OR_RETURN(const struct node_tlswrap_symaddrs_t symbol_offsets,
+                      UpdateNodeTLSWrapSymAddrs(pid, host_proc_exe, ver));
 
   // Optimisitcally update the SSL lib source since the probes can trigger
   // before the BPF map is updated. This value is cleaned up when the upid is
@@ -519,48 +569,58 @@ StatusOr<int> UProbeManager::AttachNodeJsOpenSSLUprobes(const uint32_t pid,
   PX_ASSIGN_OR_RETURN(auto elf_reader, ElfReader::Create(host_proc_exe));
   PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(uprobe_tmpls, host_proc_exe, elf_reader.get()));
 
+  nodejs_binaries_.emplace(binary_key, symbol_offsets);
   return kOpenSSLUProbes.size() + count;
 }
 
-StatusOr<int> UProbeManager::AttachGoTLSUProbes(const std::string& binary,
-                                                obj_tools::ElfReader* elf_reader,
-                                                GoOffsetLocator* offset_locator,
-                                                const std::vector<int32_t>& pids) {
+StatusOr<int> UProbeManager::AttachGoTLSUProbes(
+    const std::string& binary, obj_tools::ElfReader* elf_reader, GoOffsetLocator* offset_locator,
+    const std::vector<int32_t>& pids, std::optional<struct go_tls_symaddrs_t>* symaddrs_out) {
   // Step 1: Update BPF symbols_map on all new PIDs.
-  Status s = UpdateGoTLSSymAddrs(offset_locator, pids);
-  if (!s.ok()) {
+  StatusOr<struct go_tls_symaddrs_t> symaddrs_or = UpdateGoTLSSymAddrs(offset_locator, pids);
+  if (!symaddrs_or.ok()) {
     // Doesn't appear to be a binary with the mandatory symbols.
     // Might not even be a golang binary.
     // Either way, not of interest to probe.
     return 0;
   }
+  if (symaddrs_out != nullptr) {
+    *symaddrs_out = symaddrs_or.ValueOrDie();
+  }
 
   // Step 2: Deploy uprobes on all new binaries.
-  auto result = go_tls_probed_binaries_.insert(binary);
-  if (!result.second) {
+  const std::string binary_key = ProbedBinaryKey(binary);
+  if (go_tls_probed_binaries_.contains(binary_key)) {
     // This is not a new binary, so nothing more to do.
     return 0;
   }
-  return AttachUProbeTmpl(kGoTLSUProbeTmpls, binary, elf_reader);
+  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kGoTLSUProbeTmpls, binary, elf_reader));
+  go_tls_probed_binaries_.insert(binary_key);
+  return count;
 }
 
-StatusOr<int> UProbeManager::AttachGoHTTP2UProbes(const std::string& binary,
-                                                  obj_tools::ElfReader* elf_reader,
-                                                  GoOffsetLocator* offset_locator,
-                                                  const std::vector<int32_t>& pids) {
+StatusOr<int> UProbeManager::AttachGoHTTP2UProbes(
+    const std::string& binary, obj_tools::ElfReader* elf_reader, GoOffsetLocator* offset_locator,
+    const std::vector<int32_t>& pids, std::optional<struct go_http2_symaddrs_t>* symaddrs_out) {
   // Step 1: Update BPF symaddrs for this binary.
-  Status s = UpdateGoHTTP2SymAddrs(elf_reader, offset_locator, pids);
-  if (!s.ok()) {
+  StatusOr<struct go_http2_symaddrs_t> symaddrs_or =
+      UpdateGoHTTP2SymAddrs(elf_reader, offset_locator, pids);
+  if (!symaddrs_or.ok()) {
     return 0;
+  }
+  if (symaddrs_out != nullptr) {
+    *symaddrs_out = symaddrs_or.ValueOrDie();
   }
 
   // Step 2: Deploy uprobes on all new binaries.
-  auto result = go_http2_probed_binaries_.insert(binary);
-  if (!result.second) {
+  const std::string binary_key = ProbedBinaryKey(binary);
+  if (go_http2_probed_binaries_.contains(binary_key)) {
     // This is not a new binary, so nothing more to do.
     return 0;
   }
-  return AttachUProbeTmpl(kHTTP2ProbeTmpls, binary, elf_reader);
+  PX_ASSIGN_OR_RETURN(int count, AttachUProbeTmpl(kHTTP2ProbeTmpls, binary, elf_reader));
+  go_http2_probed_binaries_.insert(binary_key);
+  return count;
 }
 
 namespace {
@@ -631,55 +691,58 @@ int UProbeManager::DeployOpenSSLUProbes(const absl::flat_hash_set<md::UPID>& pid
       continue;
     }
 
-    auto count_or = AttachOpenSSLUProbesOnDynamicLib(pid.pid());
-    if (count_or.ok()) {
-      uprobe_count += count_or.ValueOrDie();
+    bool matched_dynamic_lib = false;
+    auto dyn_count_or = AttachOpenSSLUProbesOnDynamicLib(pid.pid(), &matched_dynamic_lib);
+    if (dyn_count_or.ok()) {
+      uprobe_count += dyn_count_or.ValueOrDie();
       VLOG(1) << absl::Substitute(
           "Attaching OpenSSL uprobes on dynamic library succeeded for PID $0: $1 probes", pid.pid(),
-          count_or.ValueOrDie());
+          dyn_count_or.ValueOrDie());
     } else {
-      monitor_.AppendSourceStatusRecord("socket_tracer", count_or.status(),
+      monitor_.AppendSourceStatusRecord("socket_tracer", dyn_count_or.status(),
                                         "AttachOpenSSLUprobesOnDynamicLib");
       VLOG(1) << absl::Substitute(
           "Attaching OpenSSL uprobes on dynamic library failed for PID $0: $1", pid.pid(),
-          count_or.ToString());
+          dyn_count_or.ToString());
     }
 
-    count_or = AttachNodeJsOpenSSLUprobes(pid.pid(), exe_path);
-    if (count_or.ok()) {
-      uprobe_count += count_or.ValueOrDie();
+    bool matched_nodejs = false;
+    auto node_count_or = AttachNodeJsOpenSSLUprobes(pid.pid(), exe_path, &matched_nodejs);
+    if (node_count_or.ok()) {
+      uprobe_count += node_count_or.ValueOrDie();
       VLOG(1) << absl::Substitute(
           "Attaching OpenSSL uprobes on NodeJS (statically linked OpenSSL) succeeded for "
           "PID $0: $1 probes",
-          pid.pid(), count_or.ValueOrDie());
+          pid.pid(), node_count_or.ValueOrDie());
     } else {
-      monitor_.AppendSourceStatusRecord("socket_tracer", count_or.status(),
+      monitor_.AppendSourceStatusRecord("socket_tracer", node_count_or.status(),
                                         "AttachNodeJsOpenSSLUprobes");
       VLOG(1) << absl::Substitute(
           "Attaching OpenSSL uprobes on NodeJS (statically linked OpenSSL) failed for "
           "PID $0: $1",
-          pid.pid(), count_or.ToString());
+          pid.pid(), node_count_or.ToString());
     }
 
-    // Attach uprobes to statically linked applications only if no other probes have been attached.
-    if (FLAGS_stirling_trace_static_tls_binaries && count_or.ok() && count_or.ValueOrDie() == 0) {
-      count_or = AttachOpenSSLUProbesOnStaticBinary(pid.pid(), exe_path);
+    // Attach uprobes to statically linked applications only if no dynamic or NodeJS TLS matched.
+    if (FLAGS_stirling_trace_static_tls_binaries && !matched_dynamic_lib && !matched_nodejs &&
+        dyn_count_or.ok() && node_count_or.ok()) {
+      auto static_count_or = AttachOpenSSLUProbesOnStaticBinary(pid.pid(), exe_path);
 
-      if (count_or.ok() && count_or.ValueOrDie() > 0) {
-        uprobe_count += count_or.ValueOrDie();
-        PX_UNUSED(openssl_source_map_->SetValue(pid.pid(), kStaticallyLinkedSource));
-
-        VLOG(1) << absl::Substitute(
-            "Attaching OpenSSL uprobes on executable statically linked OpenSSL library"
-            "succeeded for PID $0: $1 probes",
-            pid.pid(), count_or.ValueOrDie());
+      if (static_count_or.ok()) {
+        uprobe_count += static_count_or.ValueOrDie();
+        if (static_count_or.ValueOrDie() > 0) {
+          VLOG(1) << absl::Substitute(
+              "Attaching OpenSSL uprobes on executable statically linked OpenSSL library "
+              "succeeded for PID $0: $1 probes",
+              pid.pid(), static_count_or.ValueOrDie());
+        }
       } else {
-        monitor_.AppendSourceStatusRecord("socket_tracer", count_or.status(),
+        monitor_.AppendSourceStatusRecord("socket_tracer", static_count_or.status(),
                                           "AttachOpenSSLUprobesStaticBinary");
         VLOG(1) << absl::Substitute(
-            "Attaching OpenSSL uprobes on executable statically linked OpenSSL library failed"
+            "Attaching OpenSSL uprobes on executable statically linked OpenSSL library failed "
             "for PID $0: $1",
-            pid.pid(), count_or.ToString());
+            pid.pid(), static_count_or.ToString());
       }
     }
   }
@@ -754,9 +817,11 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
                            pid);
   }
 
-  // Only try probing .so files that we haven't already set probes on.
-  auto result = grpc_c_probed_binaries_.insert(container_libgrpcc);
-  if (!result.second) {
+  // Only try probing .so files whose inode we haven't already set probes on.
+  const std::string binary_key = ProbedBinaryKey(container_libgrpcc);
+  auto cached_it = grpc_c_probed_binaries_.find(binary_key);
+  if (cached_it != grpc_c_probed_binaries_.end()) {
+    PX_RETURN_IF_ERROR(grpc_c_versions_map_->SetValue(pid, cached_it->second));
     return 0;
   }
 
@@ -804,6 +869,8 @@ StatusOr<int> UProbeManager::AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid) 
     return error::Internal("Failed to attach a data parser parse probe, pid=$0.", pid);
   }
 
+  grpc_c_probed_binaries_.emplace(binary_key, version);
+
   VLOG(1) << absl::Substitute("Successfully attached $0 gRPC-C probes to pid $1",
                               kGrpcCUProbes.size(), pid);
 
@@ -846,10 +913,6 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
       VLOG(1) << absl::Substitute(kUprobeSkippedMessage, binary_filepath);
       continue;
     }
-    // Don't bother rescanning binaries that have been scanned before to avoid unnecessary work.
-    if (!scanned_binaries_.insert(binary).second) {
-      continue;
-    }
 
     if (cfg_disable_self_probing_) {
       // Don't try to attach uprobes to self.
@@ -857,6 +920,31 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
       if (pid_vec.size() == 1 && pid_vec[0] == kPID) {
         continue;
       }
+    }
+
+    if (!fs::Exists(binary_path)) {
+      continue;
+    }
+
+    // Deduplicate scanned binaries by underlying inode ("<st_dev>:<st_ino>") rather than the
+    // PID-specific "/proc/<pid>/root/..." path string. If the inode was already scanned, skip ELF
+    // and DWARF parsing while still populating per-PID Go symaddr maps for traceable Go binaries.
+    const std::string binary_key = ProbedBinaryKey(binary_path);
+    auto scanned_it = scanned_binaries_.find(binary_key);
+    if (scanned_it != scanned_binaries_.end()) {
+      const ScannedGoBinary& cached = scanned_it->second;
+      if (cached.traceable) {
+        for (int32_t pid : pid_vec) {
+          PX_UNUSED(go_common_symaddrs_map_->SetValue(pid, cached.common));
+          if (cached.tls.has_value()) {
+            PX_UNUSED(go_tls_symaddrs_map_->SetValue(pid, cached.tls.value()));
+          }
+          if (cached.http2.has_value()) {
+            PX_UNUSED(go_http2_symaddrs_map_->SetValue(pid, cached.http2.value()));
+          }
+        }
+      }
+      continue;
     }
 
     // Read binary's symbols.
@@ -874,12 +962,16 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     // Avoid going past this point if not a golang program.
     // The DwarfReader is memory intensive, and the remaining probes are Golang specific.
     if (!IsGoExecutable(elf_reader.get())) {
+      scanned_binaries_.emplace(binary_key, ScannedGoBinary{.traceable = false});
       continue;
     }
 
     StatusOr<std::unique_ptr<DwarfReader>> dwarf_reader_status =
         DwarfReader::CreateIndexingAll(binary);
     if (!dwarf_reader_status.ok()) {
+      if (fs::Exists(binary_path)) {
+        scanned_binaries_.emplace(binary_key, ScannedGoBinary{.traceable = false});
+      }
       VLOG(1) << absl::Substitute(
           "Failed to get binary $0 debug symbols. Cannot deploy uprobes. "
           "Message = $1",
@@ -895,6 +987,9 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
       go_version = build_info_pair.first;
       build_info = std::move(build_info_pair.second);
     } else {
+      if (fs::Exists(binary_path)) {
+        scanned_binaries_.emplace(binary_key, ScannedGoBinary{.traceable = false});
+      }
       VLOG(1) << absl::Substitute("Failed to read build info from binary $0. Message = $1", binary,
                                   build_info_s.status().msg());
 
@@ -909,19 +1004,29 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
     FunctionArgMap function_offsets;
     std::unique_ptr<GoOffsetLocator> offset_locator = std::make_unique<GoOffsetLocator>(
         dwarf_reader.get(), struct_offsets, function_offsets, build_info, go_version);
-    Status s = UpdateGoCommonSymAddrs(elf_reader.get(), offset_locator.get(), pid_vec);
-    if (!s.ok()) {
+    StatusOr<struct go_common_symaddrs_t> common_symaddrs_or =
+        UpdateGoCommonSymAddrs(elf_reader.get(), offset_locator.get(), pid_vec);
+    if (!common_symaddrs_or.ok()) {
+      if (fs::Exists(binary_path)) {
+        scanned_binaries_.emplace(binary_key, ScannedGoBinary{.traceable = false});
+      }
       VLOG(1) << absl::Substitute(
           "Golang binary $0 does not have the mandatory symbols (e.g. TCPConn).", binary);
       continue;
     }
 
+    ScannedGoBinary cached_entry;
+    cached_entry.traceable = true;
+    cached_entry.common = common_symaddrs_or.ValueOrDie();
+    bool attach_failed = false;
+
     // GoTLS Probes.
     if (!cfg_disable_go_tls_tracing_) {
       VLOG(1) << absl::Substitute("Attempting to attach Go TLS uprobes to binary $0", binary);
-      StatusOr<int> attach_status =
-          AttachGoTLSUProbes(binary, elf_reader.get(), offset_locator.get(), pid_vec);
+      StatusOr<int> attach_status = AttachGoTLSUProbes(
+          binary, elf_reader.get(), offset_locator.get(), pid_vec, &cached_entry.tls);
       if (!attach_status.ok()) {
+        attach_failed = true;
         monitor_.AppendSourceStatusRecord("socket_tracer", attach_status.status(),
                                           "AttachGoTLSUProbes");
         LOG_FIRST_N(WARNING, 10) << absl::Substitute("Failed to attach GoTLS Uprobes to $0: $1",
@@ -933,9 +1038,10 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
 
     // Go HTTP2 Probes.
     if (!cfg_disable_go_tls_tracing_ && cfg_enable_http2_tracing_) {
-      StatusOr<int> attach_status =
-          AttachGoHTTP2UProbes(binary, elf_reader.get(), offset_locator.get(), pid_vec);
+      StatusOr<int> attach_status = AttachGoHTTP2UProbes(
+          binary, elf_reader.get(), offset_locator.get(), pid_vec, &cached_entry.http2);
       if (!attach_status.ok()) {
+        attach_failed = true;
         monitor_.AppendSourceStatusRecord("socket_tracer", attach_status.status(),
                                           "AttachGoHTTP2UProbes");
         LOG_FIRST_N(WARNING, 10) << absl::Substitute("Failed to attach HTTP2 Uprobes to $0: $1",
@@ -943,6 +1049,10 @@ int UProbeManager::DeployGoUProbes(const absl::flat_hash_set<md::UPID>& pids) {
       } else {
         uprobe_count += attach_status.ValueOrDie();
       }
+    }
+
+    if (!attach_failed) {
+      scanned_binaries_.emplace(binary_key, std::move(cached_entry));
     }
   }
 
@@ -959,8 +1069,14 @@ absl::flat_hash_set<md::UPID> UProbeManager::PIDsToRescanForUProbes() {
   }
   uint32_t asid = proc_tracker_.upids().begin()->asid();
 
+  absl::flat_hash_set<upid_t> upids_with_mmap_snapshot;
+  {
+    const std::lock_guard<std::mutex> lock(upids_with_mmap_mutex_);
+    upids_with_mmap_snapshot.swap(upids_with_mmap_);
+  }
+
   absl::flat_hash_set<md::UPID> upids_to_rescan;
-  for (const auto& pid : upids_with_mmap_) {
+  for (const auto& pid : upids_with_mmap_snapshot) {
     md::UPID upid(asid, pid.pid, pid.start_time_ticks);
 
     if (proc_tracker_.upids().contains(upid) && !proc_tracker_.new_upids().contains(upid)) {
@@ -989,8 +1105,6 @@ absl::flat_hash_set<md::UPID> UProbeManager::PIDsToRescanForUProbes() {
       }
     }
   }
-
-  upids_with_mmap_.clear();
 
   return upids_to_rescan;
 }

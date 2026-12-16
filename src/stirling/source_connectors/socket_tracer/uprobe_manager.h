@@ -18,13 +18,17 @@
 
 #pragma once
 
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
 #include <absl/synchronization/mutex.h>
 
 #include "src/common/system/proc_parser.h"
@@ -50,6 +54,13 @@ DECLARE_bool(stirling_trace_static_tls_binaries);
 
 namespace px {
 namespace stirling {
+
+/**
+ * Returns a stable deduplication key ("<st_dev>:<st_ino>") for a binary or shared library path,
+ * falling back to the path string if stat() fails. This ensures paths under different mount
+ * namespaces (e.g. "/proc/<pid>/root/...") that resolve to the same underlying inode share a key.
+ */
+std::string ProbedBinaryKey(const std::filesystem::path& binary);
 
 /**
  * Describes a UProbe template.
@@ -110,6 +121,15 @@ class UProbeManager {
   bool ThreadsRunning() { return num_deploy_uprobes_threads_ != 0; }
 
  private:
+  friend class UProbeManagerTest;
+
+  struct ScannedGoBinary {
+    bool traceable = false;
+    struct go_common_symaddrs_t common = {};
+    std::optional<struct go_tls_symaddrs_t> tls;
+    std::optional<struct go_http2_symaddrs_t> http2;
+  };
+
   inline static constexpr auto kHTTP2ProbeTmpls = MakeArray<UProbeTmpl>({
       // Probes on Golang net/http2 library.
       UProbeTmpl{
@@ -501,9 +521,10 @@ class UProbeManager {
    *         is not a Go binary or doesn't use a Go HTTP2 library; instead the return value will be
    *         zero.
    */
-  StatusOr<int> AttachGoHTTP2UProbes(const std::string& binary, obj_tools::ElfReader* elf_reader,
-                                     GoOffsetLocator* offset_locator,
-                                     const std::vector<int32_t>& pids);
+  StatusOr<int> AttachGoHTTP2UProbes(
+      const std::string& binary, obj_tools::ElfReader* elf_reader, GoOffsetLocator* offset_locator,
+      const std::vector<int32_t>& pids,
+      std::optional<struct go_http2_symaddrs_t>* symaddrs_out = nullptr);
 
   /**
    * Attaches the required probes for GoTLS tracing to the specified binary, if it is a compatible
@@ -519,27 +540,32 @@ class UProbeManager {
    */
   StatusOr<int> AttachGoTLSUProbes(const std::string& binary, obj_tools::ElfReader* elf_reader,
                                    GoOffsetLocator* offset_locator,
-                                   const std::vector<int32_t>& new_pids);
+                                   const std::vector<int32_t>& new_pids,
+                                   std::optional<struct go_tls_symaddrs_t>* symaddrs_out = nullptr);
 
   /**
    * Attaches the required probes for OpenSSL tracing to the specified PID, if it uses OpenSSL.
    *
    * @param pid The PID of the process whose mount namespace is examined for OpenSSL dynamic library
    * files.
+   * @param matched_lib Optional output set to true if a dynamic OpenSSL-compatible library matched
+   *                    for pid (even if its inode already had uprobes attached).
    * @return The number of uprobes deployed. It is not an error if the binary
    *         does not use OpenSSL; instead the return value will be zero.
    */
-  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid);
+  StatusOr<int> AttachOpenSSLUProbesOnDynamicLib(uint32_t pid, bool* matched_lib = nullptr);
 
   /**
    * Attaches the required probes for OpenSSL tracing the executable of the specified PID.
    * The OpenSSL library is assumed to be statically linked into the executable.
    *
    * @param pid The PID of the process whose executable is attached with the probes.
+   * @param matched_node Optional output set to true if the process is a NodeJS executable.
    * @return The number of uprobes deployed. It is not an error if the binary
    * does not use OpenSSL; instead the return value will be zero.
    */
-  StatusOr<int> AttachNodeJsOpenSSLUprobes(uint32_t pid, const std::filesystem::path& binary_path);
+  StatusOr<int> AttachNodeJsOpenSSLUprobes(uint32_t pid, const std::filesystem::path& binary_path,
+                                           bool* matched_node = nullptr);
 
   /**
    * Attaches the required probes for TLS tracing to the specified PID if the binary is
@@ -580,13 +606,16 @@ class UProbeManager {
 
   Status UpdateOpenSSLSymAddrs(px::stirling::obj_tools::RawFptrManager* fptrManager,
                                std::filesystem::path container_lib, uint32_t pid);
-  Status UpdateGoCommonSymAddrs(obj_tools::ElfReader* elf_reader, GoOffsetLocator* offset_locator,
-                                const std::vector<int32_t>& pids);
-  Status UpdateGoHTTP2SymAddrs(obj_tools::ElfReader* elf_reader, GoOffsetLocator* offset_locator,
-                               const std::vector<int32_t>& pids);
-  Status UpdateGoTLSSymAddrs(GoOffsetLocator* offset_locator, const std::vector<int32_t>& pids);
-  Status UpdateNodeTLSWrapSymAddrs(int32_t pid, const std::filesystem::path& node_exe,
-                                   const SemVer& ver);
+  StatusOr<struct go_common_symaddrs_t> UpdateGoCommonSymAddrs(obj_tools::ElfReader* elf_reader,
+                                                               GoOffsetLocator* offset_locator,
+                                                               const std::vector<int32_t>& pids);
+  StatusOr<struct go_http2_symaddrs_t> UpdateGoHTTP2SymAddrs(obj_tools::ElfReader* elf_reader,
+                                                             GoOffsetLocator* offset_locator,
+                                                             const std::vector<int32_t>& pids);
+  StatusOr<struct go_tls_symaddrs_t> UpdateGoTLSSymAddrs(GoOffsetLocator* offset_locator,
+                                                         const std::vector<int32_t>& pids);
+  StatusOr<struct node_tlswrap_symaddrs_t> UpdateNodeTLSWrapSymAddrs(
+      int32_t pid, const std::filesystem::path& node_exe, const SemVer& ver);
 
   // Clean-up various BPF maps used to communicate symbol addresses per PID.
   // Once the PID has terminated, the information is not required anymore.
@@ -612,6 +641,7 @@ class UProbeManager {
   std::unique_ptr<system::ProcParser> proc_parser_;
   ProcTracker proc_tracker_;
 
+  std::mutex upids_with_mmap_mutex_;
   absl::flat_hash_set<upid_t> upids_with_mmap_;
 
   // Count the number of times PIDsToRescanForUProbes() has been called.
@@ -622,17 +652,19 @@ class UProbeManager {
   // and exponentially grows every time nothing new is found.
   absl::flat_hash_map<md::UPID, int> backoff_map_;
 
-  // Records the binaries that have uprobes attached, so we don't try to probe them again.
+  // Records the binaries (keyed by ProbedBinaryKey st_dev:st_ino) that have been scanned or have
+  // uprobes attached, so we don't re-parse ELFs or re-attach uprobes across PIDs sharing an inode.
   // TODO(oazizi): How should these sets be cleaned up of old binaries, once they are deleted?
   //               Without clean-up, these could consume more-and-more memory.
   absl::flat_hash_set<std::string> openssl_probed_binaries_;
-  absl::flat_hash_set<std::string> scanned_binaries_;
+  absl::flat_hash_map<std::string, bool> static_tls_binaries_;
+  absl::flat_hash_map<std::string, ScannedGoBinary> scanned_binaries_;
   absl::flat_hash_set<std::string> uprobe_opt_out_;
   absl::flat_hash_set<std::string> go_probed_binaries_;
   absl::flat_hash_set<std::string> go_http2_probed_binaries_;
   absl::flat_hash_set<std::string> go_tls_probed_binaries_;
-  absl::flat_hash_set<std::string> nodejs_binaries_;
-  absl::flat_hash_set<std::string> grpc_c_probed_binaries_;
+  absl::flat_hash_map<std::string, struct node_tlswrap_symaddrs_t> nodejs_binaries_;
+  absl::flat_hash_map<std::string, enum grpc_c_version_t> grpc_c_probed_binaries_;
 
   // BPF maps through which the addresses of symbols for a given pid are communicated to uprobes.
   std::unique_ptr<MapT<ssl_source_t>> openssl_source_map_;
