@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -29,6 +30,8 @@
 #include <vector>
 
 #include <absl/base/internal/spinlock.h>
+#include <absl/container/flat_hash_map.h>
+#include <absl/synchronization/mutex.h>
 
 #include "src/common/base/base.h"
 #include "src/common/json/json.h"
@@ -221,23 +224,64 @@ class StirlingImpl final : public Stirling {
   void EnablePIDTrace(int pid);
   void DisablePIDTrace(int pid);
 
-  void UpdateDynamicTraceStatus(const sole::uuid& uuid,
-                                const StatusOr<stirlingpb::Publish>& status);
-
  private:
+  struct DynamicTraceInfo {
+    std::string source_connector;
+    std::string tracepoint;
+    std::string output_table;
+  };
+
+  struct TraceLifecycleState {
+    uint64_t gen = 0;
+    uint64_t installed_gen = 0;
+    bool remove_requested = false;
+    uint32_t pending_gen_ops = 0;
+  };
+
+  // Serializes dynamic trace connector compilation, AddSource, and RemoveSource across workers.
+  absl::Mutex dynamic_trace_op_mutex_;
+
+  // Protects dynamic trace lifecycle state, in-flight worker count, and status maps.
+  absl::Mutex dynamic_trace_state_mutex_;
+
   // Adds a source to Stirling, and updates all state accordingly.
   Status AddSource(std::unique_ptr<SourceConnector> source);
 
   // Removes a source and all its info classes from stirling.
   Status RemoveSource(std::string_view source_name);
 
+  // Initializes a new generation for trace_id under dynamic_trace_state_mutex_.
+  uint64_t InitTraceLifecycleLocked(
+      const sole::uuid& trace_id,
+      const dynamic_tracing::ir::logical::TracepointDeployment& program)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(dynamic_trace_state_mutex_);
+
+  // Updates status map and appends a probe status record under dynamic_trace_state_mutex_.
+  void UpdateDynamicTraceStatusLocked(const sole::uuid& uuid,
+                                      const StatusOr<stirlingpb::Publish>& status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(dynamic_trace_state_mutex_);
+
+  // Updates status for trace_id only if gen is still active and removal was not requested.
+  void UpdateDynamicTraceStatusForGen(const sole::uuid& uuid, uint64_t gen,
+                                      const StatusOr<stirlingpb::Publish>& status);
+
   // Creates and deploys dynamic tracing source.
   void DeployDynamicTraceConnector(
-      sole::uuid trace_id,
+      sole::uuid trace_id, uint64_t gen,
       std::unique_ptr<dynamic_tracing::ir::logical::TracepointDeployment> program);
 
   // Destroys a dynamic tracing source created by DeployDynamicTraceConnector.
-  void DestroyDynamicTraceConnector(sole::uuid trace_id);
+  // Returns true if final status/lifecycle cleanup is allowed when pending ops reach zero.
+  bool DestroyDynamicTraceConnector(sole::uuid trace_id, uint64_t target_gen);
+
+  // Returns true if deployment of gen for trace_id has been cancelled, superseded, or stopped.
+  bool IsDynamicTraceDeployCancelled(const sole::uuid& trace_id, uint64_t gen);
+
+  // Completes an in-flight dynamic trace worker operation and cleans up state if removal finished.
+  void FinishDynamicTraceOp(const sole::uuid& trace_id, uint64_t gen, bool allow_erase);
+
+  // Marks dynamic tracing as stopping and waits for all detached worker threads to finish.
+  void DrainDynamicTraceOps();
 
   // Main run implementation.
   void RunCore();
@@ -273,20 +317,17 @@ class StirlingImpl final : public Stirling {
   AgentMetadataCallback agent_metadata_callback_ = nullptr;
   AgentMetadataType agent_metadata_;
 
-  absl::base_internal::SpinLock dynamic_trace_status_map_lock_;
+  int in_flight_dynamic_trace_ops_ ABSL_GUARDED_BY(dynamic_trace_state_mutex_) = 0;
+  bool dynamic_trace_stopping_ ABSL_GUARDED_BY(dynamic_trace_state_mutex_) = false;
+  uint64_t next_dynamic_trace_gen_ ABSL_GUARDED_BY(dynamic_trace_state_mutex_) = 0;
+  absl::flat_hash_map<sole::uuid, TraceLifecycleState> dynamic_trace_lifecycle_
+      ABSL_GUARDED_BY(dynamic_trace_state_mutex_);
   absl::flat_hash_map<sole::uuid, StatusOr<stirlingpb::Publish>> dynamic_trace_status_map_
-      ABSL_GUARDED_BY(dynamic_trace_status_map_lock_);
+      ABSL_GUARDED_BY(dynamic_trace_state_mutex_);
+  absl::flat_hash_map<sole::uuid, DynamicTraceInfo> trace_id_info_map_
+      ABSL_GUARDED_BY(dynamic_trace_state_mutex_);
 
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();
-
-  struct DynamicTraceInfo {
-    std::string source_connector;
-    std::string tracepoint;
-    std::string output_table;
-  };
-
-  absl::flat_hash_map<sole::uuid, DynamicTraceInfo> trace_id_info_map_
-      ABSL_GUARDED_BY(dynamic_trace_status_map_lock_);
 
   // RunCoreStats tracks how much work is accomplished in each run core iteration,
   // and it also keeps a histogram of sleep durations.
@@ -373,7 +414,10 @@ void UserSignalHandler(int /* signum */, siginfo_t* info, void* /* context */) {
 StirlingImpl::StirlingImpl(std::unique_ptr<SourceRegistry> registry)
     : registry_(std::move(registry)) {}
 
-StirlingImpl::~StirlingImpl() { Stop(); }
+StirlingImpl::~StirlingImpl() {
+  DrainDynamicTraceOps();
+  Stop();
+}
 
 void StirlingImpl::RegisterUserDebugSignalHandlers(int signum) {
   g_stirling_ptr = this;
@@ -457,7 +501,7 @@ Status StirlingImpl::RemoveSource(std::string_view source_name) {
                                     return s->name() == source_name;
                                   });
   if (source_iter == sources_.end()) {
-    return error::Internal("RemoveSource(): could not find source with name=$0", source_name);
+    return error::NotFound("RemoveSource(): could not find source with name=$0", source_name);
   }
   std::unique_ptr<SourceConnector>& source = *source_iter;
 
@@ -474,27 +518,6 @@ Status StirlingImpl::RemoveSource(std::string_view source_name) {
 
   return Status::OK();
 }
-
-// Returns, but updates the status map in a concurrent-safe way before doing so.
-// Also converts all statuses to Internal so they don't conflict with the formal
-// codes used on the API (e.g. NotFound or ResourceUnavailable).
-// Since these errors come from a myriad of places, there would be no way to make sure
-// an error from an underlying library doesn't produce NotFound, ResourceUnavailable
-// or some future code that we plan to reserve.
-#define RETURN_ERROR(s)                                       \
-  {                                                           \
-    Status ret_status(px::statuspb::Code::INTERNAL, s.msg()); \
-    UpdateDynamicTraceStatus(trace_id, ret_status);           \
-    LOG(INFO) << ret_status.ToString();                       \
-    return;                                                   \
-  }
-
-#define ASSIGN_OR_RETURN_ERROR(lhs, rexpr) PX_ASSIGN_OR(lhs, rexpr, RETURN_ERROR(__s__.status());)
-#define RETURN_IF_ERROR(s) \
-  auto __s__ = s;          \
-  if (!__s__.ok()) {       \
-    RETURN_ERROR(__s__);   \
-  }
 
 namespace {
 
@@ -535,16 +558,123 @@ StatusOr<std::unique_ptr<SourceConnector>> CreateDynamicSourceConnector(
 
 }  // namespace
 
+uint64_t StirlingImpl::InitTraceLifecycleLocked(
+    const sole::uuid& trace_id,
+    const dynamic_tracing::ir::logical::TracepointDeployment& program) {
+  const uint64_t gen = ++next_dynamic_trace_gen_;
+  auto& lifecycle = dynamic_trace_lifecycle_[trace_id];
+  lifecycle.gen = gen;
+  lifecycle.remove_requested = false;
+  lifecycle.pending_gen_ops = 0;
+
+  std::string source_connector =
+      (program.tracepoints_size() > 0 && program.tracepoints(0).has_bpftrace())
+          ? "dynamic_bpftrace"
+          : "dynamic_trace";
+  trace_id_info_map_[trace_id] = {.source_connector = std::move(source_connector),
+                                  .tracepoint = program.name(),
+                                  .output_table = ""};
+  return gen;
+}
+
+bool StirlingImpl::IsDynamicTraceDeployCancelled(const sole::uuid& trace_id, uint64_t gen) {
+  absl::MutexLock lock(&dynamic_trace_state_mutex_);
+  if (dynamic_trace_stopping_) {
+    return true;
+  }
+  auto it = dynamic_trace_lifecycle_.find(trace_id);
+  if (it == dynamic_trace_lifecycle_.end()) {
+    return true;
+  }
+  return it->second.gen != gen || it->second.remove_requested;
+}
+
+void StirlingImpl::FinishDynamicTraceOp(const sole::uuid& trace_id, uint64_t gen,
+                                        bool allow_erase) {
+  absl::MutexLock lock(&dynamic_trace_state_mutex_);
+  auto it = dynamic_trace_lifecycle_.find(trace_id);
+  if (it != dynamic_trace_lifecycle_.end() && it->second.gen == gen) {
+    DCHECK_GT(it->second.pending_gen_ops, 0U);
+    --it->second.pending_gen_ops;
+    if (allow_erase && it->second.remove_requested && it->second.pending_gen_ops == 0 &&
+        it->second.installed_gen != gen) {
+      dynamic_trace_status_map_.erase(trace_id);
+      trace_id_info_map_.erase(trace_id);
+      if (it->second.installed_gen == 0) {
+        dynamic_trace_lifecycle_.erase(it);
+      }
+    }
+  }
+  DCHECK_GT(in_flight_dynamic_trace_ops_, 0);
+  --in_flight_dynamic_trace_ops_;
+}
+
+void StirlingImpl::DrainDynamicTraceOps() {
+  absl::MutexLock lock(&dynamic_trace_state_mutex_);
+  dynamic_trace_stopping_ = true;
+  dynamic_trace_state_mutex_.Await(
+      absl::Condition(+[](int* count) { return *count == 0; }, &in_flight_dynamic_trace_ops_));
+}
+
 void StirlingImpl::DeployDynamicTraceConnector(
-    sole::uuid trace_id,
+    sole::uuid trace_id, uint64_t gen,
     std::unique_ptr<dynamic_tracing::ir::logical::TracepointDeployment> program) {
+  absl::MutexLock op_lock(&dynamic_trace_op_mutex_);
+
+  if (IsDynamicTraceDeployCancelled(trace_id, gen)) {
+    LOG(INFO) << absl::Substitute(
+        "DynamicTrace [$0]: Aborting deployment because removal or stop was requested.",
+        trace_id.str());
+    return;
+  }
+
+  // If an earlier generation for the same UUID is still installed (e.g., UUID reuse before
+  // the prior Destroy worker ran), evict it before compiling/attaching the new generation.
+  bool evict_prior = false;
+  {
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    auto it = dynamic_trace_lifecycle_.find(trace_id);
+    if (it != dynamic_trace_lifecycle_.end() && it->second.installed_gen != 0 &&
+        it->second.installed_gen < gen) {
+      evict_prior = true;
+    }
+  }
+  if (evict_prior) {
+    Status s = RemoveSource(kDynTraceSourcePrefix + trace_id.str());
+    if (!s.ok() && !error::IsNotFound(s)) {
+      // Convert underlying errors to INTERNAL so they don't collide with reserved API codes.
+      Status ret_status(px::statuspb::Code::INTERNAL, s.msg());
+      UpdateDynamicTraceStatusForGen(trace_id, gen, ret_status);
+      LOG(INFO) << ret_status.ToString();
+      return;
+    }
+    {
+      absl::MutexLock lock(&dynamic_trace_state_mutex_);
+      auto it = dynamic_trace_lifecycle_.find(trace_id);
+      if (it != dynamic_trace_lifecycle_.end() && it->second.installed_gen < gen) {
+        it->second.installed_gen = 0;
+      }
+    }
+    if (IsDynamicTraceDeployCancelled(trace_id, gen)) {
+      return;
+    }
+  }
+
   auto timer = ElapsedTimer();
   timer.Start();
 
   // Try creating the DynamicTraceConnector--which compiles BCC code.
-  // On failure, set status and exit.
-  ASSIGN_OR_RETURN_ERROR(std::unique_ptr<SourceConnector> source,
-                         CreateDynamicSourceConnector(trace_id, program.get()));
+  // On failure, convert to INTERNAL so underlying errors don't conflict with formal API codes
+  // (e.g. NotFound or ResourceUnavailable), set status, and exit.
+  StatusOr<std::unique_ptr<SourceConnector>> source_or =
+      CreateDynamicSourceConnector(trace_id, program.get());
+  if (!source_or.ok()) {
+    Status ret_status(px::statuspb::Code::INTERNAL, source_or.msg());
+    UpdateDynamicTraceStatusForGen(trace_id, gen, ret_status);
+    LOG(INFO) << ret_status.ToString();
+    return;
+  }
+  std::unique_ptr<SourceConnector> source = source_or.ConsumeValueOrDie();
 
   LOG(INFO) << absl::Substitute("DynamicTraceConnector [$0] created in $1 ms.", source->name(),
                                 timer.ElapsedTime_us() / 1000.0);
@@ -553,17 +683,31 @@ void StirlingImpl::DeployDynamicTraceConnector(
   std::string output_name(source->table_schemas()[0].name());
 
   {
-    absl::base_internal::SpinLockHolder lock(&dynamic_trace_status_map_lock_);
-    auto it = trace_id_info_map_.find(trace_id);
-    if (it != trace_id_info_map_.end()) {
-      trace_id_info_map_[trace_id].output_table = output_name;
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    auto it = dynamic_trace_lifecycle_.find(trace_id);
+    if (dynamic_trace_stopping_ || it == dynamic_trace_lifecycle_.end() ||
+        it->second.gen != gen || it->second.remove_requested) {
+      LOG(INFO) << absl::Substitute(
+          "DynamicTrace [$0]: Aborting deployment before AddSource because removal or stop was "
+          "requested.",
+          trace_id.str());
+      return;
+    }
+    auto info_it = trace_id_info_map_.find(trace_id);
+    if (info_it != trace_id_info_map_.end()) {
+      info_it->second.output_table = output_name;
     }
   }
 
   timer.Start();
   // Next, try adding the source (this actually tries to deploy BPF code).
-  // On failure, set status and exit, but do this outside the lock for efficiency reasons.
-  RETURN_IF_ERROR(AddSource(std::move(source)));
+  Status add_status = AddSource(std::move(source));
+  if (!add_status.ok()) {
+    Status ret_status(px::statuspb::Code::INTERNAL, add_status.msg());
+    UpdateDynamicTraceStatusForGen(trace_id, gen, ret_status);
+    LOG(INFO) << ret_status.ToString();
+    return;
+  }
   LOG(INFO) << absl::Substitute("DynamicTrace [$0]: Deployed BPF program in $1 ms.", trace_id.str(),
                                 timer.ElapsedTime_us() / 1000.0);
 
@@ -573,52 +717,90 @@ void StirlingImpl::DeployDynamicTraceConnector(
     PopulatePublishProto(&publication, info_class_mgrs_, output_name);
   }
 
-  UpdateDynamicTraceStatus(trace_id, publication);
-}
-
-void StirlingImpl::DestroyDynamicTraceConnector(sole::uuid trace_id) {
-  auto timer = ElapsedTimer();
-  timer.Start();
-
-  // Remove from stirling.
-  RETURN_IF_ERROR(RemoveSource(kDynTraceSourcePrefix + trace_id.str()));
-
-  LOG(INFO) << absl::Substitute("DynamicTrace [$0]: Removed tracepoint $1 ms.", trace_id.str(),
-                                timer.ElapsedTime_us() / 1000.0);
-
-  // Remove from map.
   {
-    absl::base_internal::SpinLockHolder lock(&dynamic_trace_status_map_lock_);
-    dynamic_trace_status_map_.erase(trace_id);
-    trace_id_info_map_.erase(trace_id);
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    auto it = dynamic_trace_lifecycle_.find(trace_id);
+    if (it != dynamic_trace_lifecycle_.end()) {
+      it->second.installed_gen = gen;
+      if (it->second.gen == gen && !it->second.remove_requested) {
+        UpdateDynamicTraceStatusLocked(trace_id, publication);
+      }
+    }
   }
 }
 
-#undef RETURN_ERROR
-#undef RETURN_IF_ERROR
-#undef ASSIGN_OR_RETURN
+bool StirlingImpl::DestroyDynamicTraceConnector(sole::uuid trace_id, uint64_t target_gen) {
+  absl::MutexLock op_lock(&dynamic_trace_op_mutex_);
+
+  bool should_remove_source = false;
+  {
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    auto it = dynamic_trace_lifecycle_.find(trace_id);
+    if (it != dynamic_trace_lifecycle_.end() && it->second.installed_gen != 0 &&
+        it->second.installed_gen <= target_gen) {
+      should_remove_source = true;
+    }
+  }
+
+  if (!should_remove_source) {
+    return true;
+  }
+
+  auto timer = ElapsedTimer();
+  timer.Start();
+
+  // Remove from stirling. If deployment was aborted before AddSource, NotFound is expected.
+  Status s = RemoveSource(kDynTraceSourcePrefix + trace_id.str());
+  if (!s.ok() && !error::IsNotFound(s)) {
+    Status ret_status(px::statuspb::Code::INTERNAL, s.msg());
+    {
+      absl::MutexLock lock(&dynamic_trace_state_mutex_);
+      auto it = dynamic_trace_lifecycle_.find(trace_id);
+      if (it != dynamic_trace_lifecycle_.end() && it->second.gen == target_gen) {
+        UpdateDynamicTraceStatusLocked(trace_id, ret_status);
+      }
+    }
+    LOG(INFO) << ret_status.ToString();
+    return false;
+  }
+
+  {
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    auto it = dynamic_trace_lifecycle_.find(trace_id);
+    if (it != dynamic_trace_lifecycle_.end() && it->second.installed_gen <= target_gen) {
+      it->second.installed_gen = 0;
+    }
+  }
+
+  LOG(INFO) << absl::Substitute("DynamicTrace [$0]: Removed tracepoint $1 ms.", trace_id.str(),
+                                timer.ElapsedTime_us() / 1000.0);
+  return true;
+}
 
 void StirlingImpl::RegisterTracepoint(
     sole::uuid trace_id,
     std::unique_ptr<dynamic_tracing::ir::logical::TracepointDeployment> program) {
-  // Temporary: Check if the target exists on this PEM, otherwise return NotFound.
+  {
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    if (dynamic_trace_stopping_) {
+      return;
+    }
+  }
+
+  // Temporary: Check if the target exists on this PEM, otherwise return FailedPrecondition.
   // TODO(oazizi): Need to think of a better way of doing this.
   //               Need to differentiate errors caused by the binary not being on the host vs
   //               other errors. Also should consider races with binary creation/deletion.
-  {
-    absl::base_internal::SpinLockHolder lock(&dynamic_trace_status_map_lock_);
-    std::string source_connector =
-        program->tracepoints(0).has_bpftrace() ? "dynamic_bpftrace" : "dynamic_trace";
-    trace_id_info_map_[trace_id] = {.source_connector = std::move(source_connector),
-                                    .tracepoint = program->name(),
-                                    .output_table = ""};
-  }
-
   if (program->has_deployment_spec()) {
     std::unique_ptr<ConnectorContext> conn_ctx = GetContext();
 
     if (conn_ctx == nullptr) {
-      UpdateDynamicTraceStatus(
+      absl::MutexLock lock(&dynamic_trace_state_mutex_);
+      if (dynamic_trace_stopping_) {
+        return;
+      }
+      InitTraceLifecycleLocked(trace_id, *program);
+      UpdateDynamicTraceStatusLocked(
           trace_id, error::FailedPrecondition(
                         "Failed to get K8s metadata; cannot resolve K8s entity to UPID"));
       return;
@@ -631,7 +813,12 @@ void StirlingImpl::RegisterTracepoint(
       LOG(ERROR) << s.ToString();
       // Most failures of ResolveTargetObjPath() are caused by incorrect/incomplete user input.
       // So the error message is sent back directly to the UI.
-      UpdateDynamicTraceStatus(
+      absl::MutexLock lock(&dynamic_trace_state_mutex_);
+      if (dynamic_trace_stopping_) {
+        return;
+      }
+      InitTraceLifecycleLocked(trace_id, *program);
+      UpdateDynamicTraceStatusLocked(
           trace_id,
           error::FailedPrecondition(
               "Target binary/UPID not found, error message: $0",
@@ -640,20 +827,27 @@ void StirlingImpl::RegisterTracepoint(
     }
   }
 
-  // Initialize the status of this trace to pending.
+  uint64_t gen = 0;
   {
-    absl::base_internal::SpinLockHolder lock(&dynamic_trace_status_map_lock_);
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    if (dynamic_trace_stopping_) {
+      return;
+    }
+    gen = InitTraceLifecycleLocked(trace_id, *program);
+    dynamic_trace_lifecycle_[trace_id].pending_gen_ops = 1;
     dynamic_trace_status_map_[trace_id] =
         error::ResourceUnavailable("Probe deployment in progress.");
+    ++in_flight_dynamic_trace_ops_;
   }
 
-  auto t =
-      std::thread(&StirlingImpl::DeployDynamicTraceConnector, this, trace_id, std::move(program));
-  t.detach();
+  std::thread([this, trace_id, gen, prog = std::move(program)]() mutable {
+    DEFER(FinishDynamicTraceOp(trace_id, gen, /*allow_erase=*/true););
+    DeployDynamicTraceConnector(trace_id, gen, std::move(prog));
+  }).detach();
 }
 
 StatusOr<stirlingpb::Publish> StirlingImpl::GetTracepointInfo(sole::uuid trace_id) {
-  absl::base_internal::SpinLockHolder lock(&dynamic_trace_status_map_lock_);
+  absl::MutexLock lock(&dynamic_trace_state_mutex_);
 
   auto iter = dynamic_trace_status_map_.find(trace_id);
   if (iter == dynamic_trace_status_map_.end()) {
@@ -665,11 +859,29 @@ StatusOr<stirlingpb::Publish> StirlingImpl::GetTracepointInfo(sole::uuid trace_i
 }
 
 Status StirlingImpl::RemoveTracepoint(sole::uuid trace_id) {
-  // Change the status of this trace to pending while we delete it.
-  UpdateDynamicTraceStatus(trace_id, error::ResourceUnavailable("Probe removal in progress."));
+  uint64_t target_gen = 0;
+  {
+    absl::MutexLock lock(&dynamic_trace_state_mutex_);
+    if (dynamic_trace_stopping_) {
+      return Status::OK();
+    }
+    auto it = dynamic_trace_lifecycle_.find(trace_id);
+    if (it == dynamic_trace_lifecycle_.end()) {
+      return Status::OK();
+    }
+    target_gen = it->second.gen;
+    it->second.remove_requested = true;
+    ++it->second.pending_gen_ops;
+    ++in_flight_dynamic_trace_ops_;
+    UpdateDynamicTraceStatusLocked(trace_id,
+                                   error::ResourceUnavailable("Probe removal in progress."));
+  }
 
-  auto t = std::thread(&StirlingImpl::DestroyDynamicTraceConnector, this, trace_id);
-  t.detach();
+  std::thread([this, trace_id, target_gen]() {
+    bool allow_erase = true;
+    DEFER(FinishDynamicTraceOp(trace_id, target_gen, allow_erase););
+    allow_erase = DestroyDynamicTraceConnector(trace_id, target_gen);
+  }).detach();
 
   return Status::OK();
 }
@@ -891,6 +1103,7 @@ Status StirlingImpl::WaitUntilRunning(std::chrono::milliseconds timeout) const {
 void StirlingImpl::Stop() {
   run_enable_ = false;
   WaitForStop();
+  DrainDynamicTraceOps();
 
   // Stop all sources.
   // This is important to release any BPF resources that were acquired.
@@ -926,9 +1139,8 @@ void StirlingImpl::DisablePIDTrace(int pid) {
   }
 }
 
-void StirlingImpl::UpdateDynamicTraceStatus(const sole::uuid& trace_id,
-                                            const StatusOr<stirlingpb::Publish>& s) {
-  absl::base_internal::SpinLockHolder lock(&dynamic_trace_status_map_lock_);
+void StirlingImpl::UpdateDynamicTraceStatusLocked(const sole::uuid& trace_id,
+                                                  const StatusOr<stirlingpb::Publish>& s) {
   dynamic_trace_status_map_[trace_id] = s;
 
   // Find program name and log dynamic trace status update to Stirling Monitor.
@@ -951,6 +1163,16 @@ void StirlingImpl::UpdateDynamicTraceStatus(const sole::uuid& trace_id,
     if (!s.ok() && s.code() != statuspb::Code::RESOURCE_UNAVAILABLE) {
       trace_id_info_map_.erase(trace_id);
     }
+  }
+}
+
+void StirlingImpl::UpdateDynamicTraceStatusForGen(const sole::uuid& trace_id, uint64_t gen,
+                                                  const StatusOr<stirlingpb::Publish>& s) {
+  absl::MutexLock lock(&dynamic_trace_state_mutex_);
+  auto it = dynamic_trace_lifecycle_.find(trace_id);
+  if (it != dynamic_trace_lifecycle_.end() && it->second.gen == gen &&
+      !it->second.remove_requested) {
+    UpdateDynamicTraceStatusLocked(trace_id, s);
   }
 }
 

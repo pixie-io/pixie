@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <regex>
 
@@ -560,6 +561,143 @@ TEST_F(CPPDynamicBPFTraceTest, TraceTestExe) {
   constexpr size_t kArgIdx = 1;
 
   EXPECT_EQ(record_batch[kArgIdx]->Get<types::Int64Value>(0).val, 3);
+}
+
+namespace {
+
+void TriggerVFSActivity() {
+  int fd = open("/etc/hosts", O_RDONLY);
+  if (fd < 0) {
+    fd = open("/proc/self/cmdline", O_RDONLY);
+  }
+  ASSERT_GE(fd, 0);
+  char buf[64];
+  ssize_t n = read(fd, buf, sizeof(buf));
+  PX_UNUSED(n);
+  close(fd);
+}
+
+void ExpectBothTags(SourceConnector* connector) {
+  constexpr int kTableNum = 0;
+  constexpr int kTagColIdx = 1;
+  const DataTableSchema& table_schema = connector->table_schemas()[kTableNum];
+
+  bool saw_r = false;
+  bool saw_m = false;
+  Timeout t;
+  while ((!saw_r || !saw_m) && !t.TimedOut()) {
+    TriggerVFSActivity();
+
+    SystemWideStandaloneContext ctx;
+    DataTable data_table(/*id*/ 0, table_schema);
+    connector->set_data_tables({&data_table});
+    connector->TransferData(&ctx);
+    std::vector<TaggedRecordBatch> tablets = data_table.ConsumeRecords();
+    for (const auto& tablet : tablets) {
+      const auto& records = tablet.records;
+      for (size_t i = 0; i < records[kTagColIdx]->Size(); ++i) {
+        std::string tag = records[kTagColIdx]->Get<types::StringValue>(i);
+        if (tag == "R") {
+          saw_r = true;
+        } else if (tag == "M") {
+          saw_m = true;
+        }
+      }
+    }
+  }
+
+  EXPECT_TRUE(saw_r) << "Did not receive rows from wildcard-list kprobe clause (tag=R).";
+  EXPECT_TRUE(saw_m) << "Did not receive rows from non-wildcard kprobe clause (tag=M).";
+}
+
+}  // namespace
+
+TEST(DynamicBPFTraceConnectorTest, CycleMultiProbeWildcardKprobe) {
+  TracepointDeployment_Tracepoint tracepoint;
+  tracepoint.set_table_name("vfs_cycle_table");
+
+  const std::string script = absl::Substitute(
+      R"(
+kprobe:vfs_read, kprobe:vfs_read.constprop.* /pid == $0/ {
+  printf("pid:%u tag:%s", pid, "R");
+}
+kprobe:vfs_open /pid == $0/ {
+  printf("pid:%u tag:%s", pid, "M");
+}
+)",
+      getpid());
+  tracepoint.mutable_bpftrace()->set_program(script);
+
+  // Run 3 sequential deploy -> trigger -> assert R & M -> Stop & destroy cycles.
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    SCOPED_TRACE(absl::Substitute("Sequential cycle $0", cycle));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<SourceConnector> connector,
+        DynamicBPFTraceConnector::Create(absl::Substitute("cycle_$0", cycle), tracepoint));
+    ASSERT_OK(connector->Init());
+    ExpectBothTags(connector.get());
+    ASSERT_OK(connector->Stop());
+  }
+
+  // Test overlapping deployment: deploy instance 2 before stopping instance 1,
+  // then stop instance 1 and verify instance 2 continues emitting both clauses.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<SourceConnector> connector1,
+                       DynamicBPFTraceConnector::Create("overlap_1", tracepoint));
+  ASSERT_OK(connector1->Init());
+  ExpectBothTags(connector1.get());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<SourceConnector> connector2,
+                       DynamicBPFTraceConnector::Create("overlap_2", tracepoint));
+  ASSERT_OK(connector2->Init());
+  ExpectBothTags(connector1.get());
+  ExpectBothTags(connector2.get());
+
+  ASSERT_OK(connector1->Stop());
+  connector1.reset();
+
+  ExpectBothTags(connector2.get());
+  ASSERT_OK(connector2->Stop());
+}
+
+TEST(DynamicBPFTraceConnectorTest, MultiProbeClauseFailsClosedWhenZeroAttach) {
+  // When every attach point in a multi-attachpoint clause fails to attach,
+  // Init() must fail closed rather than silently succeeding with a dead clause.
+  {
+    TracepointDeployment_Tracepoint tracepoint;
+    tracepoint.set_table_name("unattachable_clause_table");
+    constexpr char kAllDeadClauseScript[] = R"(
+kprobe:__pixie_nonexistent_fn_a, kprobe:__pixie_nonexistent_fn_b {
+  printf("pid:%u tag:%s", pid, "R");
+}
+kprobe:vfs_open {
+  printf("pid:%u tag:%s", pid, "M");
+}
+)";
+    tracepoint.mutable_bpftrace()->set_program(kAllDeadClauseScript);
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<SourceConnector> connector,
+                         DynamicBPFTraceConnector::Create("dead_clause", tracepoint));
+    EXPECT_THAT(connector->Init(),
+                StatusIs(statuspb::INTERNAL, HasSubstr("Failed to attach any probe for:")));
+  }
+
+  // Conversely, when at least one attach point in a multi-attachpoint clause attaches,
+  // Init() succeeds.
+  {
+    TracepointDeployment_Tracepoint tracepoint;
+    tracepoint.set_table_name("partial_clause_table");
+    constexpr char kPartialValidClauseScript[] = R"(
+kprobe:__pixie_nonexistent_fn_a, kprobe:vfs_read {
+  printf("pid:%u tag:%s", pid, "R");
+}
+)";
+    tracepoint.mutable_bpftrace()->set_program(kPartialValidClauseScript);
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<SourceConnector> connector,
+                         DynamicBPFTraceConnector::Create("partial_clause", tracepoint));
+    ASSERT_OK(connector->Init());
+    ASSERT_OK(connector->Stop());
+  }
 }
 
 }  // namespace stirling

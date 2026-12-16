@@ -22,9 +22,11 @@
 #include <driver.h>
 
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
+
+#include <absl/base/attributes.h>
+#include <absl/synchronization/mutex.h>
 
 #include "src/common/base/base.h"
 
@@ -120,7 +122,7 @@ class BPFTraceWrapper {
   // The compiled BPF bytecode.
   bpftrace::BpfBytecode bytecode_;
 
-  std::mutex compilation_mutex_;
+  static absl::Mutex compilation_mutex_;
 
   bool compiled_ = false;
   bool printf_to_table_ = false;

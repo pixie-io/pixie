@@ -16,6 +16,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <thread>
+#include <vector>
+
 #include <absl/functional/bind_front.h>
 
 #include "src/common/testing/testing.h"
@@ -186,6 +189,30 @@ TEST(BPFTracerWrapperTest, InconsistentPrintfs) {
         bpftrace_wrapper.CompileForPrintfOutput(script).status(),
         StatusIs(statuspb::INTERNAL,
                  HasSubstr("All printf statements must have exactly the same format string")));
+  }
+}
+
+TEST(BPFTracerWrapperTest, ConcurrentCompile) {
+  constexpr std::string_view kScript = R"(
+    tracepoint:sched:sched_process_exec {
+      printf("pid:%u", pid);
+    }
+  )";
+
+  constexpr int kNumThreads = 4;
+  std::vector<BPFTraceWrapper> wrappers(kNumThreads);
+  std::vector<Status> statuses(kNumThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&, i]() { statuses[i] = wrappers[i].CompileForPrintfOutput(kScript); });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  for (int i = 0; i < kNumThreads; ++i) {
+    EXPECT_OK(statuses[i]);
   }
 }
 
