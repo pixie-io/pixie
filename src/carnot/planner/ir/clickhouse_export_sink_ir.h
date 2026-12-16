@@ -41,7 +41,8 @@ class ClickHouseExportSinkIR : public OperatorIR {
  public:
   explicit ClickHouseExportSinkIR(int64_t id) : OperatorIR(id, IRNodeType::kClickHouseExportSink) {}
 
-  Status Init(OperatorIR* parent, const std::string& table_name, const std::string& clickhouse_dsn);
+  Status Init(OperatorIR* parent, const std::string& table_name, const std::string& clickhouse_dsn,
+              bool insecure = false);
 
   StatusOr<planpb::ClickHouseConfig> ParseClickHouseDSN(const std::string& dsn);
 

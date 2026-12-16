@@ -17,7 +17,9 @@
  */
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <google/protobuf/text_format.h>
@@ -138,6 +140,93 @@ TEST_F(ClickHouseExportSinkTest, required_input_columns) {
   ASSERT_EQ(required_input_columns.size(), 1);
   EXPECT_THAT(required_input_columns[0],
               ::testing::UnorderedElementsAre("time_", "hostname", "count"));
+}
+
+class ClickHouseExportSinkTLSTest : public ASTVisitorTest {
+ protected:
+  planpb::ClickHouseConfig ConfigFor(const std::string& dsn, std::optional<bool> insecure) {
+    (*compiler_state_->relation_map())["table"] =
+        table_store::schema::Relation({types::TIME64NS, types::STRING}, {"time_", "hostname"});
+    auto src = MakeMemSource("table");
+    EXPECT_OK(src->ResolveType(compiler_state_.get()));
+    auto sink_or_s =
+        insecure.has_value()
+            ? graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "t", dsn, *insecure)
+            : graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "t", dsn);
+    EXPECT_OK(sink_or_s);
+    auto sink = sink_or_s.ConsumeValueOrDie();
+    sink->PullParentTypes();
+    EXPECT_OK(sink->UpdateOpAfterParentTypesResolved());
+    EXPECT_OK(sink->ResolveType(compiler_state_.get()));
+    planpb::Operator pb;
+    EXPECT_OK(sink->ToProto(&pb));
+    return pb.clickhouse_sink_op().clickhouse_config();
+  }
+};
+
+TEST_F(ClickHouseExportSinkTLSTest, tls_by_default) {
+  EXPECT_FALSE(ConfigFor("user:pass@ch:9440/db", std::nullopt).insecure());
+}
+
+TEST_F(ClickHouseExportSinkTLSTest, insecure_carried_and_copied) {
+  EXPECT_TRUE(ConfigFor("user:pass@ch:9000/db", true).insecure());
+
+  (*compiler_state_->relation_map())["table"] =
+      table_store::schema::Relation({types::TIME64NS, types::STRING}, {"time_", "hostname"});
+  auto src = MakeMemSource("table");
+  ASSERT_OK(src->ResolveType(compiler_state_.get()));
+  ASSERT_OK_AND_ASSIGN(auto sink, graph->CreateNode<ClickHouseExportSinkIR>(
+                                      src->ast(), src, "t", "pem_writer@ch:9440/db", true));
+  ASSERT_OK_AND_ASSIGN(auto copied_ir, graph->Clone());
+  IRNode* copied_node = copied_ir->Get(sink->id());
+  ASSERT_NE(copied_node, nullptr);
+  ASSERT_EQ(copied_node->type(), IRNodeType::kClickHouseExportSink);
+  auto* copied_sink = static_cast<ClickHouseExportSinkIR*>(copied_node);
+  copied_sink->PullParentTypes();
+  ASSERT_OK(copied_sink->UpdateOpAfterParentTypesResolved());
+  ASSERT_OK(copied_sink->ResolveType(compiler_state_.get()));
+  planpb::Operator pb;
+  ASSERT_OK(copied_sink->ToProto(&pb));
+  EXPECT_TRUE(pb.clickhouse_sink_op().clickhouse_config().insecure());
+  EXPECT_EQ(pb.clickhouse_sink_op().clickhouse_config().username(), "pem_writer");
+  EXPECT_EQ(pb.clickhouse_sink_op().clickhouse_config().password(), "");
+}
+
+TEST_F(ClickHouseExportSinkTLSTest, dsn_without_password_and_validation) {
+  auto cert_login = ConfigFor("clickhouse://pem_writer@ch:9440/db", std::nullopt);
+  EXPECT_EQ(cert_login.username(), "pem_writer");
+  EXPECT_EQ(cert_login.password(), "");
+  EXPECT_FALSE(cert_login.insecure());
+
+  auto src = MakeMemSource("table");
+  ASSERT_OK_AND_ASSIGN(
+      auto sink, graph->CreateNode<ClickHouseExportSinkIR>(src->ast(), src, "t", "u:p@ch:9440/db"));
+  ASSERT_OK_AND_ASSIGN(auto config, sink->ParseClickHouseDSN("pem_writer@ch:9440/db"));
+  EXPECT_EQ(config.username(), "pem_writer");
+  EXPECT_EQ(config.password(), "");
+  EXPECT_EQ(config.host(), "ch");
+  EXPECT_EQ(config.port(), 9440);
+  EXPECT_EQ(config.database(), "db");
+
+  ASSERT_OK_AND_ASSIGN(config, sink->ParseClickHouseDSN("pem_writer:@ch:9440/db"));
+  EXPECT_EQ(config.username(), "pem_writer");
+  EXPECT_EQ(config.password(), "");
+
+  ASSERT_OK_AND_ASSIGN(config, sink->ParseClickHouseDSN("u:p:w@ch:9440/db"));
+  EXPECT_EQ(config.password(), "p:w");
+
+  for (const auto& invalid_dsn : {
+           "@ch:9440/db",
+           ":pass@ch:9440/db",
+           "user@:9440/db",
+           "user@ch:0/db",
+           "user@ch:70000/db",
+           "user@ch:99999999999999/db",
+       }) {
+    StatusOr<planpb::ClickHouseConfig> bad = sink->ParseClickHouseDSN(invalid_dsn);
+    ASSERT_NOT_OK(bad) << invalid_dsn;
+    EXPECT_EQ(bad.status().code(), statuspb::INVALID_ARGUMENT) << invalid_dsn;
+  }
 }
 
 }  // namespace planner

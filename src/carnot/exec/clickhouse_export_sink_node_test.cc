@@ -202,6 +202,7 @@ class ClickHouseExportSinkNodeTest : public ::testing::Test {
     config->set_username("default");
     config->set_password("test_password");
     config->set_database("default");
+    config->set_insecure(true);
 
     ch_op->set_table_name(table_name);
 
@@ -344,6 +345,7 @@ TEST_F(ClickHouseExportSinkNodeTest, UINT128Export) {
   config->set_username("default");
   config->set_password("test_password");
   config->set_database("default");
+  config->set_insecure(true);
 
   ch_op->set_table_name(table_name);
 

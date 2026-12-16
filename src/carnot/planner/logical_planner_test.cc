@@ -1039,6 +1039,29 @@ px.export(otel_df, px.otel.Data(
 )))otel");
 }
 
+TEST_F(LogicalPlannerTest, CreateCompilerStatePropagatesClickHouseInsecure) {
+  RegistryInfo registry_info;
+  ASSERT_OK(registry_info.Init(info_));
+
+  auto state = testutils::CreateOnePEMOneKelvinPlannerState();
+  auto* ch_config = state.mutable_clickhouse_config();
+  ch_config->set_host("clickhouse.pl.svc");
+  ch_config->set_port(9440);
+  ch_config->set_username("pem_writer");
+  ch_config->set_database("pixie");
+
+  ASSERT_OK_AND_ASSIGN(auto default_tls_state, CreateCompilerState(state, &registry_info, 0));
+  ASSERT_NE(default_tls_state->clickhouse_config(), nullptr);
+  EXPECT_FALSE(default_tls_state->clickhouse_config()->insecure());
+  EXPECT_EQ(default_tls_state->clickhouse_config()->username(), "pem_writer");
+  EXPECT_EQ(default_tls_state->clickhouse_config()->password(), "");
+
+  ch_config->set_insecure(true);
+  ASSERT_OK_AND_ASSIGN(auto insecure_state, CreateCompilerState(state, &registry_info, 0));
+  ASSERT_NE(insecure_state->clickhouse_config(), nullptr);
+  EXPECT_TRUE(insecure_state->clickhouse_config()->insecure());
+}
+
 }  // namespace planner
 }  // namespace carnot
 }  // namespace px

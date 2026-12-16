@@ -107,6 +107,7 @@ StatusOr<std::unique_ptr<CompilerState>> CreateCompilerState(
     clickhouse_config->set_username(logical_state.clickhouse_config().username());
     clickhouse_config->set_password(logical_state.clickhouse_config().password());
     clickhouse_config->set_database(logical_state.clickhouse_config().database());
+    clickhouse_config->set_insecure(logical_state.clickhouse_config().insecure());
   }
 
   // Create a CompilerState obj using the relation map and grabbing the current time.

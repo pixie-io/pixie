@@ -400,6 +400,7 @@ message ClickHouseSourceOperator {
 
   // End time for time-based filtering (nanoseconds since epoch)
   int64 end_time = 14;
+  bool insecure = 15;
 }
 
 // OTelLog maps operator columns to each field in the OpenTelemetry Log configuration.
@@ -582,6 +583,7 @@ message ClickHouseConfig {
   string password = 5;
   // The ClickHouse database name.
   string database = 6;
+  bool insecure = 7;
 }
 
 // Defines a resource. Discussed in depth in the OpenTelemetry spec.

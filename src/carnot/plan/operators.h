@@ -372,6 +372,7 @@ class ClickHouseSourceOperator : public Operator {
   std::string DebugString() const override;
 
   std::string host() const { return pb_.host(); }
+  bool insecure() const { return pb_.insecure(); }
   int32_t port() const { return pb_.port(); }
   std::string username() const { return pb_.username(); }
   std::string password() const { return pb_.password(); }

@@ -69,6 +69,8 @@ Status ClickHouseExportSinkNode::OpenImpl(ExecState* /*exec_state*/) {
   options.SetUser(config.username());
   options.SetPassword(config.password());
   options.SetDefaultDatabase(config.database());
+  clickhouse_client_.reset();
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(config.insecure(), &options, &ssl_ctx_));
 
   PX_ASSIGN_OR_RETURN(clickhouse_client_, ch::CreateClient(options));
 

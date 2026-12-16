@@ -201,6 +201,7 @@ port: 9000
 username: "default"
 password: "test_password"
 database: "default"
+insecure: true
 query: "SELECT id, name, value FROM test_table"
 batch_size: 2
 streaming: false
@@ -1472,6 +1473,7 @@ planpb::Operator CreateTestClickHouseSourcePB() {
     username: "default"
     password: "test_password"
     database: "default"
+    insecure: true
     query: "SELECT id, name, value FROM test_table ORDER BY id"
     batch_size: 1024
     streaming: false

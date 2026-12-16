@@ -127,6 +127,49 @@ TEST_F(ClickHouseSourceTest, time_range_to_proto) {
   EXPECT_EQ(pb.clickhouse_source_op().end_time(), 2000);
 }
 
+TEST_F(ClickHouseSourceTest, tls_by_default_and_client_cert_passwordless) {
+  (*compiler_state_->relation_map())["http_events"] = HttpEventsRelation();
+
+  std::vector<std::string> columns = {"req_path", "hostname", "event_time"};
+  ASSERT_OK_AND_ASSIGN(
+      auto* source, graph->CreateNode<ClickHouseSourceIR>(
+                        ast, "http_events", columns, "clickhouse-server", 9440, "pem_writer", "",
+                        "pixie", "event_time"));
+  EXPECT_FALSE(source->insecure());
+  ASSERT_OK(source->ResolveType(compiler_state_.get()));
+
+  planpb::Operator pb;
+  ASSERT_OK(source->ToProto(&pb));
+  const auto& ch = pb.clickhouse_source_op();
+  EXPECT_EQ(ch.host(), "clickhouse-server");
+  EXPECT_EQ(ch.port(), 9440);
+  EXPECT_EQ(ch.username(), "pem_writer");
+  EXPECT_EQ(ch.password(), "");
+  EXPECT_EQ(ch.database(), "pixie");
+  EXPECT_FALSE(ch.insecure());
+}
+
+TEST_F(ClickHouseSourceTest, insecure_carried_and_copied) {
+  (*compiler_state_->relation_map())["http_events"] = HttpEventsRelation();
+
+  std::vector<std::string> columns = {"req_path", "hostname", "event_time"};
+  ASSERT_OK_AND_ASSIGN(auto* source, graph->CreateNode<ClickHouseSourceIR>(
+                                         ast, "http_events", columns, "localhost", 9000, "default",
+                                         "test_password", "default", "event_time"));
+  source->SetInsecure(true);
+  EXPECT_TRUE(source->insecure());
+
+  ASSERT_OK_AND_ASSIGN(auto copied_ir, graph->Clone());
+  auto copied_sources = copied_ir->FindNodesOfType(IRNodeType::kClickHouseSource);
+  ASSERT_EQ(copied_sources.size(), 1U);
+  auto* copied_source = static_cast<ClickHouseSourceIR*>(copied_sources[0]);
+  EXPECT_TRUE(copied_source->insecure());
+  ASSERT_OK(copied_source->ResolveType(compiler_state_.get()));
+  planpb::Operator pb;
+  ASSERT_OK(copied_source->ToProto(&pb));
+  EXPECT_TRUE(pb.clickhouse_source_op().insecure());
+}
+
 }  // namespace planner
 }  // namespace carnot
 }  // namespace px

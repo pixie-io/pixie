@@ -68,6 +68,8 @@ class ClickHouseSourceIR : public OperatorIR {
   std::string password() const { return password_; }
   std::string database() const { return database_; }
   std::string timestamp_column() const { return timestamp_column_; }
+  bool insecure() const { return insecure_; }
+  void SetInsecure(bool insecure) { insecure_ = insecure; }
 
   void SetTimeStartNS(int64_t time_start_ns) { time_start_ns_ = time_start_ns; }
   void SetTimeStopNS(int64_t time_stop_ns) { time_stop_ns_ = time_stop_ns; }
@@ -124,6 +126,7 @@ class ClickHouseSourceIR : public OperatorIR {
   std::string username_ = "default";
   std::string password_ = "";
   std::string database_ = "default";
+  bool insecure_ = false;
 
   // ClickHouse column configuration
   std::string timestamp_column_ = "event_time";

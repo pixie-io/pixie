@@ -38,6 +38,7 @@ pl_cc_library(
         ["*.h"],
     ),
     deps = [
+        "//src/carnot/clickhouse:cc_library",
         "//src/carnot/dag:cc_library",
         "//src/carnot/planner/compiler_error_context:cc_library",
         "//src/carnot/planner/compiler_state:cc_library",

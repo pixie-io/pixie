@@ -204,6 +204,7 @@ class ClickHouseSourceNodeTest : public ::testing::Test {
     ch_op->set_username("default");
     ch_op->set_password("test_password");
     ch_op->set_database("default");
+    ch_op->set_insecure(true);
     ch_op->set_query(query);
     ch_op->set_batch_size(1024);
     ch_op->set_streaming(false);

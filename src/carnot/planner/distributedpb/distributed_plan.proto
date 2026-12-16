@@ -156,6 +156,7 @@ message ClickHouseConfig {
   string password = 5;
   // The ClickHouse database name.
   string database = 6;
+  bool insecure = 7;
 }
 
 message PluginConfig {

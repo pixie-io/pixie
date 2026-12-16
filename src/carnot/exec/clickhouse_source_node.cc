@@ -147,6 +147,8 @@ Status ClickHouseSourceNode::OpenImpl(ExecState* exec_state) {
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  client_.reset();
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(plan_node_->insecure(), &options, &ssl_ctx_));
 
   PX_ASSIGN_OR_RETURN(client_, ch::CreateClient(options));
 

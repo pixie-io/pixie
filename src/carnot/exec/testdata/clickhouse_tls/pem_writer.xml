@@ -1,0 +1,14 @@
+<clickhouse>
+    <users>
+        <pem_writer>
+            <ssl_certificates>
+                <common_name>pem_writer</common_name>
+            </ssl_certificates>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+        </pem_writer>
+    </users>
+</clickhouse>

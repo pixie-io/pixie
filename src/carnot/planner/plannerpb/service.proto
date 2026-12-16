@@ -89,6 +89,7 @@ message Configs {
     string password = 5;
     // The ClickHouse database name.
     string database = 6;
+    bool insecure = 7;
   }
   ClickHouseConfig clickhouse_config = 3;
 }

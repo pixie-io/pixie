@@ -20,6 +20,7 @@
 
 #include <clickhouse/client.h>
 
+#include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/planner/ir/ir.h"
 
 namespace px {
@@ -40,6 +41,7 @@ Status ClickHouseSourceIR::ToProto(planpb::Operator* op) const {
   pb->set_username(username_);
   pb->set_password(password_);
   pb->set_database(database_);
+  pb->set_insecure(insecure_);
 
   if (!column_index_map_set()) {
     return error::InvalidArgument("ClickHouseSource columns are not set.");
@@ -133,6 +135,7 @@ Status ClickHouseSourceIR::CopyFromNodeImpl(const IRNode* node,
   database_ = source_ir->database_;
   port_ = source_ir->port_;
   host_ = source_ir->host_;
+  insecure_ = source_ir->insecure_;
 
   return Status::OK();
 }
@@ -184,6 +187,8 @@ StatusOr<table_store::schema::Relation> ClickHouseSourceIR::InferRelationFromCli
   options.SetUser(username_);
   options.SetPassword(password_);
   options.SetDefaultDatabase(database_);
+  clickhouse_tls::SSLContext ssl_ctx;
+  PX_RETURN_IF_ERROR(clickhouse_tls::Configure(insecure_, &options, &ssl_ctx));
 
   // Create ClickHouse client
   std::unique_ptr<clickhouse::Client> client;

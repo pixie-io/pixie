@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "src/carnot/clickhouse/tls.h"
 #include "src/carnot/exec/exec_node.h"
 #include "src/carnot/planpb/plan.pb.h"
 #include "src/common/base/base.h"
@@ -46,6 +47,8 @@ class ClickHouseExportSinkNode : public SinkNode {
 
  private:
   std::unique_ptr<table_store::schema::RowDescriptor> input_descriptor_;
+  // Declared before clickhouse_client_ so clickhouse_client_ is destroyed before ssl_ctx_.
+  clickhouse_tls::SSLContext ssl_ctx_;
   std::unique_ptr<clickhouse::Client> clickhouse_client_;
   std::unique_ptr<plan::ClickHouseExportSinkOperator> plan_node_;
 };
