@@ -53,12 +53,15 @@ static __inline void process_openssl_data(struct pt_regs* ctx, uint64_t id,
   // Succinctly, DO NOT MODIFY THE DATATYPE for bytes_count.
   int bytes_count = PT_REGS_RC(ctx);
 
-  // SSL_write_ex and SSL_read_ex will return 1 on success, which means that
-  // all requested application data bytes have been written to the SSL connection.
-  // The number of bytes read or written will be contained in the pointer passed
-  // as the fourth argument to the function.
-  if (bytes_count == 1 && args->ssl_ex_len != NULL) {
-    size_t ex_bytes;
+  // SSL_write_ex and SSL_read_ex (and WolfSSL equivalents) return 1 on success.
+  // The number of bytes read or written is stored in the pointer passed as the
+  // fourth argument; if that pointer is NULL, the actual byte count cannot be
+  // determined safely.
+  if (is_ex_call) {
+    if (bytes_count != 1 || args->ssl_ex_len == NULL) {
+      return;
+    }
+    size_t ex_bytes = 0;
     BPF_PROBE_READ_VAR(ex_bytes, args->ssl_ex_len);
     bytes_count = ex_bytes;
   }
@@ -141,7 +144,10 @@ static __inline int get_fd_and_eval_nested_syscall_detection(uint64_t pid_tgid) 
     debug.ssl_source = ssl_source;
     debug.mismatched_fd = mismatched_fds;
 
-    struct conn_info_t* conn_info = get_or_create_conn_info(tgid, nested_syscall_fd_ptr->fd);
+    struct conn_info_t* conn_info =
+        nested_syscall_fd_ptr->fd != kInvalidFD
+            ? get_or_create_conn_info(tgid, nested_syscall_fd_ptr->fd)
+            : NULL;
     debug.protocol = conn_info != NULL ? conn_info->protocol : kProtocolUnknown;
 
     openssl_trace_state.update(&error_status_idx, &status_code);
@@ -279,6 +285,7 @@ static int probe_ret_SSL_write_syscall_fd_access_agnostic(struct pt_regs* ctx, b
 
   int fd = get_fd_and_eval_nested_syscall_detection(id);
   if (fd == kInvalidFD) {
+    active_ssl_write_args_map.delete(&id);
     return 0;
   }
 
@@ -346,6 +353,7 @@ static int probe_ret_SSL_read_syscall_fd_access_agnostic(struct pt_regs* ctx, bo
 
   int fd = get_fd_and_eval_nested_syscall_detection(id);
   if (fd == kInvalidFD) {
+    active_ssl_read_args_map.delete(&id);
     return 0;
   }
 

@@ -104,4 +104,5 @@ enum ssl_source_t {
   kLibPythonSource,
   kLibNettyTcnativeSource,
   kStaticallyLinkedSource,
+  kLibWolfSSLSource,
 };

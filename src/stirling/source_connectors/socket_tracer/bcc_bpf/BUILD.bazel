@@ -38,6 +38,7 @@ cc_library(
         "node_openssl_trace.c",
         "openssl_trace.c",
         "protocol_inference.h",
+        "wolfssl_trace.c",
     ],
     deps = [
         "//src/stirling/bpf_tools/bcc_bpf:headers",
