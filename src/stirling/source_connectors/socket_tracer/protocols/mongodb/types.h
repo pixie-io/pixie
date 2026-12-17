@@ -18,7 +18,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -46,7 +48,16 @@ enum class Type : int32_t {
 constexpr uint8_t kHeaderLength = 16;
 constexpr uint8_t kMessageLengthSize = 4;
 constexpr uint8_t kSectionLengthSize = 4;
+constexpr uint8_t kMinBSONDocSize = 5;
+constexpr uint8_t kOpCompressedHeaderSize = 9;
 constexpr uint8_t kHeaderAndFlagSize = 20;
+
+enum class CompressorId : uint8_t {
+  kNoop = 0,
+  kSnappy = 1,
+  kZlib = 2,
+  kZstd = 3,
+};
 
 constexpr uint32_t kChecksumBitmask = 1;
 constexpr uint32_t kMoreToComeBitmask = 1 << 1;
@@ -79,8 +90,11 @@ constexpr std::string_view kOk = "ok";
 constexpr std::string_view kHello = "hello";
 constexpr std::string_view kIsMaster = "isMaster";
 constexpr std::string_view kIsMasterAlternate = "ismaster";
+constexpr std::string_view kOpCompressed = "OP_COMPRESSED";
 
-constexpr int32_t kMaxBSONObjSize = 16000000;
+constexpr int32_t kMaxBSONObjSize = 16 * 1024 * 1024;
+constexpr int32_t kMaxMessageSize = 48 * 1024 * 1024;
+constexpr size_t kMaxDecompressedPayloadSize = 4 * 1024 * 1024;
 
 /**
  * MongoDB's Wire Protocol documentation can be found here:
@@ -144,9 +158,18 @@ struct Frame : public FrameBase {
   std::string frame_body;
   uint32_t checksum = 0;
   bool is_handshake = false;
+  bool is_anomalous = false;
 
   bool consumed = false;
-  size_t ByteSize() const override { return sizeof(Frame); }
+  size_t ByteSize() const override {
+    size_t total = sizeof(Frame) + op_msg_type.size() + frame_body.size();
+    for (const auto& section : sections) {
+      for (const auto& doc : section.documents) {
+        total += doc.size();
+      }
+    }
+    return total;
+  }
 
   std::string ToString() const override {
     return absl::Substitute(

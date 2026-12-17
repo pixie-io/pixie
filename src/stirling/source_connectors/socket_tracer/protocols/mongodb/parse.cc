@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/mongodb/decode.h"
@@ -33,28 +34,32 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Frame* frame, 
     return ParseState::kInvalid;
   }
 
-  BinaryDecoder decoder(*buf);
-  if (decoder.BufSize() < mongodb::kHeaderLength) {
+  if (buf->size() < mongodb::kHeaderLength) {
     return ParseState::kNeedsMoreData;
   }
 
-  // Get the length of the packet. This length contains the size of the field containing the
-  // message's length itself.
-  PX_ASSIGN_OR(frame->length, decoder.ExtractLEInt<int32_t>(), return ParseState::kInvalid);
-  if (decoder.BufSize() < size_t(frame->length - mongodb::kMessageLengthSize)) {
+  BinaryDecoder header_decoder(*buf);
+
+  // Get the length of the packet. This length includes the 16-byte standard message header.
+  // Validate bounds before casting to size_t so sub-header or negative lengths cannot underflow.
+  PX_ASSIGN_OR(frame->length, header_decoder.ExtractLEInt<int32_t>(), return ParseState::kInvalid);
+  if (frame->length < mongodb::kHeaderLength || frame->length > mongodb::kMaxMessageSize) {
+    return ParseState::kInvalid;
+  }
+
+  const size_t frame_length = static_cast<size_t>(frame->length);
+  if (buf->size() < frame_length) {
     return ParseState::kNeedsMoreData;
   }
 
-  // Get the Request ID.
-  PX_ASSIGN_OR(frame->request_id, decoder.ExtractLEInt<int32_t>(), return ParseState::kInvalid);
+  // Get the Request ID, Response To, and opCode.
+  PX_ASSIGN_OR(frame->request_id, header_decoder.ExtractLEInt<int32_t>(),
+               return ParseState::kInvalid);
+  PX_ASSIGN_OR(frame->response_to, header_decoder.ExtractLEInt<int32_t>(),
+               return ParseState::kInvalid);
+  PX_ASSIGN_OR(frame->op_code, header_decoder.ExtractLEInt<int32_t>(), return ParseState::kInvalid);
 
-  // Get the Response To.
-  PX_ASSIGN_OR(frame->response_to, decoder.ExtractLEInt<int32_t>(), return ParseState::kInvalid);
-
-  // Get the message's op code (type).
-  PX_ASSIGN_OR(frame->op_code, decoder.ExtractLEInt<int32_t>(), return ParseState::kInvalid);
-
-  // Make sure the op code is a valid type for MongoDB.
+  // Make sure the opCode is a valid type for MongoDB.
   Type frame_type = static_cast<Type>(frame->op_code);
   if (!(frame_type == Type::kOPMsg || frame_type == Type::kOPReply ||
         frame_type == Type::kOPUpdate || frame_type == Type::kOPInsert ||
@@ -64,16 +69,19 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Frame* frame, 
     return ParseState::kInvalid;
   }
 
-  // Parser will ignore Op Codes that have been deprecated/removed from version 5.0 onwards as well
-  // as kOPCompressed and kReserved which are not supported by the parser yet.
-  if (frame_type != Type::kOPMsg) {
-    buf->remove_prefix(frame->length);
+  // Slice the exact payload for this frame so payload decoding cannot read into subsequent frames
+  // or leave unconsumed bytes on the TCP stream.
+  std::string_view payload =
+      buf->substr(mongodb::kHeaderLength, frame_length - mongodb::kHeaderLength);
+  BinaryDecoder payload_decoder(payload);
+
+  ParseState parse_state = mongodb::ProcessPayload(type, &payload_decoder, frame);
+  if (parse_state == ParseState::kIgnored) {
+    buf->remove_prefix(frame_length);
     return ParseState::kIgnored;
   }
-
-  ParseState parse_state = mongodb::ProcessPayload(&decoder, frame);
   if (parse_state == ParseState::kSuccess) {
-    *buf = decoder.Buf();
+    buf->remove_prefix(frame_length);
 
     if (type == message_type_t::kRequest) {
       state->stream_order.push_back(std::pair(frame->request_id, false));

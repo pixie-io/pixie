@@ -64,7 +64,7 @@ void FindMoreToComeResponses(
     auto next_resp_it = std::upper_bound(
         next_resp_deque.begin(), next_resp_deque.end(), *latest_resp_ts,
         [](const uint64_t ts, const mongodb::Frame& frame) { return ts < frame.timestamp_ns; });
-    if (next_resp_it->timestamp_ns < *latest_resp_ts) {
+    if (next_resp_it == next_resp_deque.end() || next_resp_it->timestamp_ns < *latest_resp_ts) {
       VLOG(1) << absl::Substitute(
           "Did not find a response extending the prior more to come response. RequestID: $0",
           curr_resp->request_id);
@@ -104,9 +104,32 @@ RecordsWithErrorCount<mongodb::Record> StitchFrames(
   for (auto& stream_id_pair : state->stream_order) {
     auto stream_id = stream_id_pair.first;
 
+    // Find the stream ID's request deque.
+    auto req_it = reqs->find(stream_id);
+    if (req_it == reqs->end() || req_it->second.empty()) {
+      stream_id_pair.second = true;
+      continue;
+    }
+    auto& req_deque = req_it->second;
+
     // Find the stream ID's response deque.
     auto resp_it = resps->find(stream_id);
     if (resp_it == resps->end()) {
+      if (req_deque.front().is_anomalous) {
+        mongodb::Frame req_frame = std::move(req_deque.front());
+        req_deque.pop_front();
+        if (req_deque.empty()) {
+          reqs->erase(req_it);
+        }
+        FlattenSections(&req_frame);
+
+        mongodb::Frame resp_frame;
+        resp_frame.timestamp_ns = req_frame.timestamp_ns;
+        resp_frame.response_to = req_frame.request_id;
+        records.push_back({std::move(req_frame), std::move(resp_frame)});
+        stream_id_pair.second = true;
+        continue;
+      }
       VLOG(1) << absl::Substitute("Did not find a response deque with the stream ID: $0",
                                   stream_id);
       continue;
@@ -115,22 +138,16 @@ RecordsWithErrorCount<mongodb::Record> StitchFrames(
     // Response deque for the stream ID.
     auto& resp_deque = resp_it->second;
 
-    // Find the stream ID's request deque.
-    auto req_it = reqs->find(stream_id);
-    // The request deque should exist in the reqs map since the state contained the stream ID.
-    CTX_DCHECK(req_it != reqs->end());
-
-    // Request deque for the stream ID.
-    auto& req_deque = req_it->second;
-
     // Track the latest response timestamp to compare against request frame's timestamp later.
     uint64_t latest_resp_ts = 0;
+    bool matched_resp = false;
 
     // Stitch the first frame in the response deque with the corresponding request frame.
     for (auto& resp_frame : resp_deque) {
       if (resp_frame.consumed) {
         continue;
       }
+      matched_resp = true;
 
       latest_resp_ts = resp_frame.timestamp_ns;
 
@@ -163,8 +180,9 @@ RecordsWithErrorCount<mongodb::Record> StitchFrames(
       FlattenSections(&req_frame);
       FlattenSections(&resp_frame);
 
-      // Ignore stitching the request/response if either one is a handshaking frame.
-      if (req_frame.is_handshake || resp_frame.is_handshake) {
+      // Ignore stitching the request/response if either one is a clean handshaking frame.
+      if ((req_frame.is_handshake || resp_frame.is_handshake) && !req_frame.is_anomalous &&
+          !resp_frame.is_anomalous) {
         req_frame.consumed = true;
         resp_frame.consumed = true;
         break;
@@ -172,6 +190,22 @@ RecordsWithErrorCount<mongodb::Record> StitchFrames(
 
       records.push_back({std::move(req_frame), std::move(resp_frame)});
       break;
+    }
+
+    if (!matched_resp && req_deque.front().is_anomalous) {
+      mongodb::Frame req_frame = std::move(req_deque.front());
+      req_deque.pop_front();
+      if (req_deque.empty()) {
+        reqs->erase(req_it);
+      }
+      FlattenSections(&req_frame);
+
+      mongodb::Frame resp_frame;
+      resp_frame.timestamp_ns = req_frame.timestamp_ns;
+      resp_frame.response_to = req_frame.request_id;
+      records.push_back({std::move(req_frame), std::move(resp_frame)});
+      stream_id_pair.second = true;
+      continue;
     }
 
     auto erase_until_iter = req_deque.begin();

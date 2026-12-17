@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "src/stirling/source_connectors/socket_tracer/bcc_bpf_intf/common.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/mongodb/types.h"
 #include "src/stirling/utils/binary_decoder.h"
 
@@ -26,8 +27,11 @@ namespace stirling {
 namespace protocols {
 namespace mongodb {
 
-ParseState ProcessOpMsg(BinaryDecoder* decoder, Frame* frame);
-ParseState ProcessPayload(BinaryDecoder* decoder, Frame* frame);
+ParseState ProcessOpMsg(message_type_t type, BinaryDecoder* decoder, Frame* frame);
+ParseState ProcessOpQuery(message_type_t type, BinaryDecoder* decoder, Frame* frame);
+ParseState ProcessOpReply(BinaryDecoder* decoder, Frame* frame);
+ParseState ProcessOpCompressed(message_type_t type, BinaryDecoder* decoder, Frame* frame);
+ParseState ProcessPayload(message_type_t type, BinaryDecoder* decoder, Frame* frame);
 
 }  // namespace mongodb
 }  // namespace protocols
