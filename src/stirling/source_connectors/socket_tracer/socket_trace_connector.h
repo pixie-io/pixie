@@ -188,9 +188,13 @@ class SocketTraceConnector : public BCCSourceConnector {
 
   explicit SocketTraceConnector(std::string_view source_name);
 
-  auto InitPerfBufferSpecs();
+  static void ResizePerfBufferSpecs(
+      std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
+      const std::map<bpf_tools::PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus);
+  static std::vector<bpf_tools::KProbeSpec> InitKProbeSpecs();
+  std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs();
+  std::vector<bpf_tools::PerfBufferSpec> InitPerfBufferSpecs(size_t ncpus);
   Status InitBPF();
-  void InitPerfBufferSpec();
   void InitProtocolTransferSpecs();
 
   ConnTracker& GetOrCreateConnTracker(struct conn_id_t conn_id);

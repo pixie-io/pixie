@@ -18,7 +18,13 @@
 
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h"
 
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include <absl/functional/bind_front.h>
 #include <gmock/gmock.h>
@@ -933,6 +939,218 @@ TEST_F(SocketTraceConnectorTest, UntrackedUPIDDoesNotTransferData) {
 
   // Should not transfer any data anymore.
   ASSERT_TRUE(http_table_->ConsumeRecords().empty());
+}
+
+TEST_F(SocketTraceConnectorTest, ResizePerfBufferSpecsProportionalScaling) {
+  using bpf_tools::PerfBufferSizeCategory;
+  using bpf_tools::PerfBufferSpec;
+
+  constexpr size_t k12CPUs = 12;
+  constexpr size_t kMaxTotalDataBytes = 256ULL * 1024 * 1024;
+  constexpr int k9MiB = 9 * 1024 * 1024;
+
+  const std::map<PerfBufferSizeCategory, size_t> category_maximums = {
+      {PerfBufferSizeCategory::kData, kMaxTotalDataBytes},
+      {PerfBufferSizeCategory::kControl, 16ULL * 1024 * 1024},
+  };
+
+  // With 5 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (45 MiB) exceeds max_per_cpu (~21.33 MiB)
+  // so ResizePerfBufferSpecs scales each buffer proportionally while keeping total raw size <= max.
+  {
+    std::vector<PerfBufferSpec> specs(5);
+    for (int i = 0; i < 5; ++i) {
+      specs[i].name = absl::StrCat("data_", i);
+      specs[i].size_bytes = k9MiB;
+      specs[i].size_category = PerfBufferSizeCategory::kData;
+    }
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs);
+
+    size_t raw_total = 0;
+    for (const auto& spec : specs) {
+      EXPECT_GT(spec.size_bytes, 4 * 1024 * 1024);
+      EXPECT_LT(spec.size_bytes, k9MiB);
+      raw_total += static_cast<size_t>(spec.size_bytes) * k12CPUs;
+    }
+    EXPECT_LE(raw_total, kMaxTotalDataBytes);
+  }
+
+  // With 2 kData buffers at 9 MiB/CPU on 12 CPUs, raw sum (18 MiB) <= max_per_cpu (~21.33 MiB), so
+  // each buffer keeps its full unscaled target size.
+  {
+    std::vector<PerfBufferSpec> specs(2);
+    for (int i = 0; i < 2; ++i) {
+      specs[i].name = absl::StrCat("data_", i);
+      specs[i].size_bytes = k9MiB;
+      specs[i].size_category = PerfBufferSizeCategory::kData;
+    }
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, category_maximums, k12CPUs);
+
+    for (const auto& spec : specs) {
+      EXPECT_EQ(spec.size_bytes, k9MiB);
+    }
+  }
+
+  // Verify positive size_bytes floor even when max_total < ncpus.
+  {
+    std::vector<PerfBufferSpec> specs = {
+        {"ctrl_0", nullptr, nullptr, nullptr, 0, PerfBufferSizeCategory::kControl},
+        {"ctrl_1", nullptr, nullptr, nullptr, 64 * 1024, PerfBufferSizeCategory::kControl},
+    };
+    const std::map<PerfBufferSizeCategory, size_t> tiny_maximums = {
+        {PerfBufferSizeCategory::kControl, 1},
+    };
+
+    SocketTraceConnectorFriend::ResizePerfBufferSpecs(&specs, tiny_maximums, k12CPUs);
+
+    for (const auto& spec : specs) {
+      EXPECT_GE(spec.size_bytes, 1);
+    }
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, DefaultPerfBufferSizesAcrossCPUs) {
+  constexpr size_t kPageSize = 4096;
+  auto allocated_bytes_per_cpu = [](int size_bytes) -> size_t {
+    const size_t pages =
+        IntRoundUpToPow2(IntRoundUpDivide(static_cast<size_t>(size_bytes), kPageSize));
+    return pages * kPageSize;
+  };
+  auto find_spec = [](const std::vector<bpf_tools::PerfBufferSpec>& specs,
+                      std::string_view name) -> const bpf_tools::PerfBufferSpec* {
+    for (const auto& spec : specs) {
+      if (spec.name == name) {
+        return &spec;
+      }
+    }
+    return nullptr;
+  };
+
+  struct ExpectedCase {
+    size_t ncpus;
+    size_t expected_control_bytes;
+    size_t expected_data_bytes;
+  };
+  const std::vector<ExpectedCase> kCases = {
+      {2, 1024 * 1024, 32 * 1024 * 1024}, {8, 1024 * 1024, 16 * 1024 * 1024},
+      {16, 512 * 1024, 8 * 1024 * 1024},  {32, 256 * 1024, 4 * 1024 * 1024},
+      {64, 128 * 1024, 2 * 1024 * 1024},
+  };
+
+  PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+  for (const auto& tc : kCases) {
+    const auto specs = source_->InitPerfBufferSpecs(tc.ncpus);
+    const auto* ctrl = find_spec(specs, "socket_control_events");
+    const auto* stats = find_spec(specs, "conn_stats_events");
+    const auto* data = find_spec(specs, "socket_data_events");
+    const auto* go_grpc = find_spec(specs, "go_grpc_events");
+    ASSERT_NE(ctrl, nullptr);
+    ASSERT_NE(stats, nullptr);
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(go_grpc, nullptr);
+
+    EXPECT_EQ(allocated_bytes_per_cpu(ctrl->size_bytes), tc.expected_control_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(stats->size_bytes), tc.expected_control_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(data->size_bytes), tc.expected_data_bytes)
+        << "ncpus=" << tc.ncpus;
+    EXPECT_EQ(allocated_bytes_per_cpu(go_grpc->size_bytes), tc.expected_data_bytes)
+        << "ncpus=" << tc.ncpus;
+  }
+
+  // With gRPC-C tracing enabled at 2 CPUs, active data buffers retain their full 32 MiB/CPU size.
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, true);
+    const auto specs = source_->InitPerfBufferSpecs(/*ncpus*/ 2);
+    const auto* data = find_spec(specs, "socket_data_events");
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(allocated_bytes_per_cpu(data->size_bytes), 32ULL * 1024 * 1024);
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, InitSpecsGateDisabledGrpcCAndMMap) {
+  auto spec_names = [](const std::vector<bpf_tools::PerfBufferSpec>& specs) {
+    std::vector<std::string> names;
+    names.reserve(specs.size());
+    for (const auto& spec : specs) {
+      names.push_back(spec.name);
+    }
+    return names;
+  };
+  auto has_mmap_kprobe = [](const std::vector<bpf_tools::KProbeSpec>& kprobes) {
+    return std::any_of(kprobes.begin(), kprobes.end(), [](const bpf_tools::KProbeSpec& kp) {
+      return kp.probe_fn == "syscall__probe_entry_mmap";
+    });
+  };
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "go_grpc_events"));
+    EXPECT_FALSE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, true);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, false);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "go_grpc_events", "grpc_c_events",
+                                       "grpc_c_header_events", "grpc_c_close_events"));
+    EXPECT_FALSE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+
+  {
+    PX_SET_FOR_SCOPE(FLAGS_stirling_enable_grpc_c_tracing, false);
+    PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, true);
+
+    EXPECT_THAT(spec_names(source_->InitPerfBufferSpecs()),
+                ::testing::ElementsAre("socket_data_events", "socket_control_events",
+                                       "conn_stats_events", "mmap_events", "go_grpc_events"));
+    EXPECT_TRUE(has_mmap_kprobe(SocketTraceConnectorFriend::InitKProbeSpecs()));
+  }
+}
+
+TEST_F(SocketTraceConnectorTest, MD5onFileHandlesEmptyAndUnmappableFilesWithoutLeakingFDs) {
+  ::px::testing::TempDir tmp_dir;
+
+  auto count_open_fds = []() {
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+      PX_UNUSED(entry);
+      ++count;
+    }
+    return count;
+  };
+
+  const std::filesystem::path empty_file = tmp_dir.path() / "empty.bin";
+  { std::ofstream ofs(empty_file, std::ios::binary); }
+
+  const std::filesystem::path hello_file = tmp_dir.path() / "hello.bin";
+  { std::ofstream(hello_file, std::ios::binary) << "abc"; }
+
+  const size_t baseline_fds = count_open_fds();
+
+  ASSERT_OK_AND_ASSIGN(const std::string empty_md5,
+                       SocketTraceConnectorFriend::MD5onFile(empty_file.string()));
+  EXPECT_EQ(empty_md5, "d41d8cd98f00b204e9800998ecf8427e");
+
+  ASSERT_OK_AND_ASSIGN(const std::string hello_md5,
+                       SocketTraceConnectorFriend::MD5onFile(hello_file.string()));
+  EXPECT_EQ(hello_md5, "900150983cd24fb0d6963f7d28e17f72");
+
+  // Opening a directory succeeds with O_RDONLY, while mmap() fails with MAP_FAILED (ENODEV/EINVAL).
+  EXPECT_NOT_OK(SocketTraceConnectorFriend::MD5onFile(tmp_dir.path().string()));
+
+  EXPECT_EQ(count_open_fds(), baseline_fds);
 }
 
 }  // namespace stirling

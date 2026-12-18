@@ -1657,7 +1657,12 @@ int syscall__probe_ret_sendfile(struct pt_regs* ctx) {
 }
 
 // void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
-int syscall__probe_entry_mmap(struct pt_regs* ctx) {
+int syscall__probe_entry_mmap(struct pt_regs* ctx, void* addr, size_t length, int prot, int flags,
+                              int fd, off_t offset) {
+  if (fd < 0) {
+    return 0;
+  }
+
   uint64_t id = bpf_get_current_pid_tgid();
   struct upid_t upid = {};
   upid.tgid = id >> 32;

@@ -219,22 +219,10 @@ Status UProbeManager::UpdateNodeTLSWrapSymAddrs(int32_t pid, const std::filesyst
 
 enum class HostPathForPIDPathSearchType { kSearchTypeEndsWith, kSearchTypeContains };
 
-// Find the paths for some libraries, which may be inside of a container.
-// Return those paths as a vector, in the same order that they came in as function arguments.
-// e.g. input: lib_names = {"libssl.so.1.1", "libcrypto.so.1.1"}
-// output: {"/usr/lib/mount/abc...def/usr/lib/libssl.so.1.1",
-// "/usr/lib/mount/abc...def/usr/lib/libcrypto.so.1.1"}
-StatusOr<std::vector<std::filesystem::path>> FindHostPathForPIDLibs(
-    const std::vector<std::string_view>& lib_names, uint32_t pid, system::ProcParser* proc_parser,
+std::vector<std::filesystem::path> MatchHostPathForPIDLibs(
+    const std::vector<std::string_view>& lib_names, uint32_t pid,
+    const absl::flat_hash_set<std::string>& mapped_lib_paths,
     HostPathForPIDPathSearchType search_type) {
-  // TODO(jps): use a mutable map<string, path> as the function argument.
-  // i.e. mapping from lib_name to lib_path.
-  // This would relieve the caller of the burden of tracking which entry
-  // in the vector belonged to which library it wanted to find.
-
-  PX_ASSIGN_OR_RETURN(const absl::flat_hash_set<std::string> mapped_lib_paths,
-                      proc_parser->GetMapPaths(pid));
-
   // container_libs: final function output.
   // found_vector: tracks the found status of each lib.
   // Initialize the return vector with empty paths,
@@ -274,6 +262,24 @@ StatusOr<std::vector<std::filesystem::path>> FindHostPathForPIDLibs(
     }
   }
   return container_libs;
+}
+
+// Find the paths for some libraries, which may be inside of a container.
+// Return those paths as a vector, in the same order that they came in as function arguments.
+// e.g. input: lib_names = {"libssl.so.1.1", "libcrypto.so.1.1"}
+// output: {"/usr/lib/mount/abc...def/usr/lib/libssl.so.1.1",
+// "/usr/lib/mount/abc...def/usr/lib/libcrypto.so.1.1"}
+StatusOr<std::vector<std::filesystem::path>> FindHostPathForPIDLibs(
+    const std::vector<std::string_view>& lib_names, uint32_t pid, system::ProcParser* proc_parser,
+    HostPathForPIDPathSearchType search_type) {
+  // TODO(jps): use a mutable map<string, path> as the function argument.
+  // i.e. mapping from lib_name to lib_path.
+  // This would relieve the caller of the burden of tracking which entry
+  // in the vector belonged to which library it wanted to find.
+
+  PX_ASSIGN_OR_RETURN(const absl::flat_hash_set<std::string> mapped_lib_paths,
+                      proc_parser->GetMapPaths(pid));
+  return MatchHostPathForPIDLibs(lib_names, pid, mapped_lib_paths, search_type);
 }
 
 StatusOr<std::vector<std::filesystem::path>> FindHostPathForPIDLibs(
@@ -370,6 +376,9 @@ std::string ProbeFuncForSocketAccessMethod(std::string_view probe_fn,
 // Return error if something unexpected occurs.
 // Return 0 if nothing unexpected, but there is nothing to deploy (e.g. no OpenSSL detected).
 StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid) {
+  PX_ASSIGN_OR_RETURN(const absl::flat_hash_set<std::string> mapped_lib_paths,
+                      proc_parser_->GetMapPaths(pid));
+
   for (auto ssl_library_match : kLibSSLMatchers) {
     const auto libssl = ssl_library_match.libssl;
     const auto libcrypto = ssl_library_match.libcrypto;
@@ -378,8 +387,8 @@ StatusOr<int> UProbeManager::AttachOpenSSLUProbesOnDynamicLib(uint32_t pid) {
     const auto search_type = ssl_library_match.search_type;
 
     // Find paths to libssl.so and libcrypto.so for the pid, if they are in use (i.e. mapped).
-    PX_ASSIGN_OR_RETURN(const std::vector<std::filesystem::path> container_lib_paths,
-                        FindHostPathForPIDLibs(lib_names, pid, proc_parser_.get(), search_type));
+    const std::vector<std::filesystem::path> container_lib_paths =
+        MatchHostPathForPIDLibs(lib_names, pid, mapped_lib_paths, search_type);
 
     const std::filesystem::path container_libssl = container_lib_paths[0];
     const std::filesystem::path container_libcrypto = container_lib_paths[1];
@@ -696,31 +705,28 @@ StatusOr<std::string> UProbeManager::MD5onFile(const std::string& file) {
     return error::Internal(absl::Substitute(
         "Failed to get the MD5 hash of file $0 because of open failure. errno $1.", file, errno));
   }
+  DEFER(close(file_descript));
 
   struct stat statbuf;
-  if (-1 == fstat(file_descript, &statbuf)) {
-    close(file_descript);  // Ignore if close fails, we already exit the function with an error on
-                           // the file.
+  if (-1 == fstat(file_descript, &statbuf) || statbuf.st_size < 0) {
     return error::Internal(absl::Substitute(
         "Failed to get the MD5 hash of file $0 because of stat failure. errno $1.", file, errno));
   }
-  uint64_t file_size = statbuf.st_size;
+  const uint64_t file_size = static_cast<uint64_t>(statbuf.st_size);
 
-  void* mapped_file_buffer =
-      mmap(/*addr*/ 0, file_size, PROT_READ, MAP_SHARED, file_descript, /*offset*/ 0);
-  if (MAP_FAILED == mapped_file_buffer) {
-    return error::Internal(absl::Substitute(
-        "Failed to map area to store file $0 that needs hashing. errno $1.", file, errno));
-  }
-  if (-1 == close(file_descript)) {
-    return error::Internal(
-        absl::Substitute("Failed to close file $0 that needs hashing. errno $1.", file, errno));
-  }
-  // This can't fail, it always returns the pointer to the hash value (3rd argument).
-  MD5((unsigned char*)mapped_file_buffer, file_size, md5_hash);
-  if (0 != munmap(mapped_file_buffer, file_size)) {
-    return error::Internal(
-        absl::Substitute("Failed to unmap file $0 that needs hashing. errno $1.", file, errno));
+  if (file_size == 0) {
+    MD5(nullptr, 0, md5_hash);
+  } else {
+    void* mapped_file_buffer =
+        mmap(/*addr*/ nullptr, file_size, PROT_READ, MAP_SHARED, file_descript, /*offset*/ 0);
+    if (MAP_FAILED == mapped_file_buffer) {
+      return error::Internal(absl::Substitute(
+          "Failed to map area to store file $0 that needs hashing. errno $1.", file, errno));
+    }
+    DEFER(munmap(mapped_file_buffer, file_size));
+
+    // This can't fail, it always returns the pointer to the hash value (3rd argument).
+    MD5(static_cast<const unsigned char*>(mapped_file_buffer), file_size, md5_hash);
   }
 
   std::basic_string_view<char> md5_hash_str_view{reinterpret_cast<char*>(md5_hash),
