@@ -36,6 +36,7 @@
 #include <utility>
 
 #include "src/common/base/base.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/system/config.h"
 #include "src/stirling/utils/linux_headers.h"
 
@@ -242,6 +243,7 @@ Status BPFTraceWrapper::Compile(std::string_view script, const std::vector<std::
   compiled_ = true;
 
 #undef ERR_MSG
+  px::ReleaseFreeMemory();
   return Status::OK();
 }
 
@@ -266,6 +268,7 @@ Status BPFTraceWrapper::Deploy(const PrintfCallback& printf_callback) {
   if (err != 0) {
     return error::Internal("Failed to run BPF code.");
   }
+  px::ReleaseFreeMemory();
   return Status::OK();
 }
 
