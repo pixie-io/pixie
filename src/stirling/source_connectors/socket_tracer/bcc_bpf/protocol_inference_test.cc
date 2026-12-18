@@ -91,9 +91,10 @@ TEST(ProtocolInferenceTest, MySQL) {
     constexpr char kQueryMessage[] = "\x24\x00\x00\x00\x16SELECT name FROM users WHERE id = ?";
     auto protocol_message = infer_protocol(kQueryMessage, sizeof(kQueryMessage), &conn_info);
     EXPECT_EQ(kProtocolMySQL, protocol_message.protocol);
+    EXPECT_FALSE(conn_info.prepend_length_header);
   }
 
-  // Test seperatedly read length header and body.
+  // Test separately read length header and body.
   {
     constexpr char kQueryHeader[4] = {'\x24', '\x00', '\x00', '\x00'};
     // Remove the null-terminator for length check requirements.
@@ -102,9 +103,36 @@ TEST(ProtocolInferenceTest, MySQL) {
 
     conn_info_t conn_info = {};
     auto header_protocol_message = infer_protocol(kQueryHeader, sizeof(kQueryHeader), &conn_info);
-    EXPECT_EQ(kUnknown, header_protocol_message.protocol);
+    EXPECT_EQ(kProtocolUnknown, header_protocol_message.protocol);
+    EXPECT_FALSE(conn_info.prepend_length_header);
+
     auto body_protocol_message = infer_protocol(kQueryBody, sizeof(kQueryBody), &conn_info);
     EXPECT_EQ(kProtocolMySQL, body_protocol_message.protocol);
+    EXPECT_EQ(kRequest, body_protocol_message.type);
+    EXPECT_TRUE(conn_info.prepend_length_header);
+
+    // Subsequent split-read packets on an already-classified MySQL connection emit the 4-byte
+    // header event directly and must not set prepend_length_header again.
+    conn_info.protocol = kProtocolMySQL;
+    header_protocol_message = infer_protocol(kQueryHeader, sizeof(kQueryHeader), &conn_info);
+    EXPECT_FALSE(conn_info.prepend_length_header);
+    body_protocol_message = infer_protocol(kQueryBody, sizeof(kQueryBody), &conn_info);
+    EXPECT_EQ(kProtocolMySQL, body_protocol_message.protocol);
+    EXPECT_FALSE(conn_info.prepend_length_header);
+  }
+
+  // A 4-byte body following a 4-byte header must preserve prev_buf for length_header extraction.
+  {
+    constexpr char kShortHeader[4] = {'\x04', '\x00', '\x00', '\x00'};
+    constexpr char kShortBody[4] = {'\x03', 'D', 'O', '1'};
+
+    conn_info_t conn_info = {};
+    EXPECT_EQ(kProtocolUnknown,
+              infer_protocol(kShortHeader, sizeof(kShortHeader), &conn_info).protocol);
+    auto body_protocol_message = infer_protocol(kShortBody, sizeof(kShortBody), &conn_info);
+    EXPECT_EQ(kProtocolMySQL, body_protocol_message.protocol);
+    EXPECT_TRUE(conn_info.prepend_length_header);
+    EXPECT_EQ(0, memcmp(conn_info.prev_buf, kShortHeader, sizeof(kShortHeader)));
   }
 }
 

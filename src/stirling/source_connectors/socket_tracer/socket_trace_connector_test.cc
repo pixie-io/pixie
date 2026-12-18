@@ -19,6 +19,7 @@
 #include "src/stirling/source_connectors/socket_tracer/socket_trace_connector.h"
 
 #include <memory>
+#include <string_view>
 
 #include <absl/functional/bind_front.h>
 #include <gmock/gmock.h>
@@ -933,6 +934,49 @@ TEST_F(SocketTraceConnectorTest, UntrackedUPIDDoesNotTransferData) {
 
   // Should not transfer any data anymore.
   ASSERT_TRUE(http_table_->ConsumeRecords().empty());
+}
+
+TEST_F(SocketTraceConnectorTest, MySQLServerSplitHeaderInference) {
+  using std::string_view_literals::operator""sv;
+  constexpr std::string_view kReqHeader = "\x0b\x00\x00\x00"sv;
+  constexpr std::string_view kReq1Body = "\x03SET @x = 1"sv;
+  constexpr std::string_view kReq2Body = "\x03SET @x = 2"sv;
+  constexpr std::string_view kOKResp = "\x07\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00"sv;
+  static_assert(kReqHeader.size() == 4);
+  static_assert(kReq1Body.size() == 0x0b);
+  static_assert(kReq2Body.size() == 0x0b);
+
+  source_->AcceptControlEvent(event_gen_.InitConn(kRoleServer));
+
+  // Packet 1: 4-byte header read advances stream pos to 4 before protocol inference, then the body
+  // read infers MySQL with prepend_length_header=true.
+  auto unsubmitted_hdr = event_gen_.InitRecvEvent<kProtocolUnknown, kRoleServer>(kReqHeader);
+  PX_UNUSED(unsubmitted_hdr);
+  auto req1_body = event_gen_.InitRecvEvent<kProtocolMySQL, kRoleServer>(kReq1Body);
+  auto req1_raw = std::make_unique<socket_data_event_t>();
+  req1_raw->attr = req1_body->attr;
+  req1_raw->attr.prepend_length_header = true;
+  memcpy(&req1_raw->attr.length_header, kReqHeader.data(), kReqHeader.size());
+  memcpy(req1_raw->msg, kReq1Body.data(), kReq1Body.size());
+  source_->HandleDataEvent(req1_raw.get(), sizeof(req1_raw->attr) + kReq1Body.size());
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolMySQL, kRoleServer>(kOKResp));
+
+  // Packet 2: protocol is already kProtocolMySQL, so both split reads arrive as normal events.
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolMySQL, kRoleServer>(kReqHeader));
+  source_->AcceptDataEvent(event_gen_.InitRecvEvent<kProtocolMySQL, kRoleServer>(kReq2Body));
+  source_->AcceptDataEvent(event_gen_.InitSendEvent<kProtocolMySQL, kRoleServer>(kOKResp));
+
+  source_->AcceptControlEvent(event_gen_.InitClose());
+  connector_->TransferData(ctx_.get());
+
+  DataTable* mysql_table = data_tables_[SocketTraceConnector::kMySQLTableNum];
+  std::vector<TaggedRecordBatch> tablets = mysql_table->ConsumeRecords();
+  ASSERT_NOT_EMPTY_AND_GET_RECORDS(RecordBatch & records, tablets);
+
+  ASSERT_THAT(records, RecordBatchSizeIs(2));
+  EXPECT_THAT(ToStringVector(records[kMySQLReqBodyIdx]), ElementsAre("SET @x = 1", "SET @x = 2"));
+  EXPECT_THAT(ToIntVector<types::Int64Value>(records[kMySQLTable.ColIndex("trace_role")]),
+              ElementsAre(kRoleServer, kRoleServer));
 }
 
 }  // namespace stirling

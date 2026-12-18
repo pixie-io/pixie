@@ -430,14 +430,12 @@ TEST_F(MySQLTraceTest, mysql_capture) {
       std::vector<mysql::Record> server_records =
           GetTargetRecords(record_batch, server_.process_pid());
 
-      // Here, the Init Record is omitted on purpose, because MySQL server reads in 4-byte header
-      // and the rest of the packet in 2 different reads. To avoid complicating BPF code, we choose
-      // to loss the first packet on the server side, which is used for protocol inference.
-      EXPECT_THAT(server_records,
-                  UnorderedElementsAre(
-                      EqMySQLRecord(kRecordScript1Cmd1), EqMySQLRecord(kRecordScript1Cmd2),
-                      EqMySQLRecord(kRecordScript1Cmd3), EqMySQLRecord(kRecordScript1Cmd4),
-                      EqMySQLRecord(kRecordScript1Cmd5), EqMySQLRecord(kRecordScript1Cmd6)));
+      EXPECT_THAT(
+          server_records,
+          UnorderedElementsAre(EqMySQLRecord(kRecordInit), EqMySQLRecord(kRecordScript1Cmd1),
+                               EqMySQLRecord(kRecordScript1Cmd2), EqMySQLRecord(kRecordScript1Cmd3),
+                               EqMySQLRecord(kRecordScript1Cmd4), EqMySQLRecord(kRecordScript1Cmd5),
+                               EqMySQLRecord(kRecordScript1Cmd6)));
     }
   }
 
@@ -470,12 +468,13 @@ TEST_F(MySQLTraceTest, mysql_capture) {
       std::vector<mysql::Record> server_records =
           GetTargetRecords(record_batch, server_.process_pid());
 
-      EXPECT_THAT(server_records,
-                  UnorderedElementsAre(
-                      EqMySQLRecord(kRecordScript2Cmd1), EqMySQLRecord(kRecordScript2Cmd2),
-                      EqMySQLRecord(kRecordScript2Cmd3), EqMySQLRecord(kRecordScript2Cmd4),
-                      EqMySQLRecord(kRecordScript2Cmd5), EqMySQLRecord(kRecordScript2Cmd6),
-                      EqMySQLRecord(kRecordScript2Cmd7), EqMySQLRecord(kRecordScript2Cmd8)));
+      EXPECT_THAT(
+          server_records,
+          UnorderedElementsAre(EqMySQLRecord(kRecordInit), EqMySQLRecord(kRecordScript2Cmd1),
+                               EqMySQLRecord(kRecordScript2Cmd2), EqMySQLRecord(kRecordScript2Cmd3),
+                               EqMySQLRecord(kRecordScript2Cmd4), EqMySQLRecord(kRecordScript2Cmd5),
+                               EqMySQLRecord(kRecordScript2Cmd6), EqMySQLRecord(kRecordScript2Cmd7),
+                               EqMySQLRecord(kRecordScript2Cmd8)));
     }
   }
 
@@ -512,6 +511,64 @@ TEST_F(MySQLTraceTest, mysql_capture) {
 
       EXPECT_THAT(records,
                   UnorderedElementsAreArray(expected_matchers.begin(), expected_matchers.end()));
+    }
+  }
+
+  // Stress-test SetMaxIdleConns(0) pattern: 25 sequential TCP connections, each executing a single
+  // query (kRecordInit) and closing immediately, verifying all 25 server-side (trace_role=2) and
+  // 25 client-side (trace_role=1) query records are captured.
+  {
+    constexpr int kNumConnections = 25;
+    StartTransferDataThread();
+
+    std::string cmd = absl::StrFormat(
+        "podman exec %s bash -c 'for i in $(seq 1 %d); do "
+        "echo -n \"\" | mysql --protocol=TCP --ssl-mode=DISABLED "
+        "--host=localhost --port=3306 -uroot >/dev/null || exit 1; "
+        "done'",
+        server_.container_name(), kNumConnections);
+    ASSERT_OK(px::Exec(cmd));
+
+    sleep(1);
+
+    StopTransferDataThread();
+
+    std::vector<TaggedRecordBatch> tablets = ConsumeRecords(SocketTraceConnector::kMySQLTableNum);
+    ASSERT_NOT_EMPTY_AND_GET_RECORDS(const types::ColumnWrapperRecordBatch& record_batch, tablets);
+
+    if (!FLAGS_tracing_mode) {
+      constexpr int kTraceRoleIdx = kMySQLTable.ColIndex("trace_role");
+      std::vector<size_t> client_query_indices;
+      std::vector<size_t> server_query_indices;
+
+      const std::vector<size_t> server_pid_indices =
+          FindRecordIdxMatchesPID(record_batch, kMySQLUPIDIdx, server_.process_pid());
+      const absl::flat_hash_set<size_t> server_pid_set(server_pid_indices.begin(),
+                                                       server_pid_indices.end());
+
+      for (size_t idx = 0; idx < record_batch[kMySQLReqCmdIdx]->Size(); ++idx) {
+        auto req_cmd = static_cast<mysql::Command>(
+            record_batch[kMySQLReqCmdIdx]->Get<types::Int64Value>(idx).val);
+        if (req_cmd != mysql::Command::kQuery) {
+          continue;
+        }
+        int64_t trace_role = record_batch[kTraceRoleIdx]->Get<types::Int64Value>(idx).val;
+        if (trace_role == kRoleClient) {
+          client_query_indices.push_back(idx);
+        } else if (trace_role == kRoleServer && server_pid_set.contains(idx)) {
+          server_query_indices.push_back(idx);
+        }
+      }
+
+      std::vector<mysql::Record> client_records =
+          ToRecordVector(record_batch, client_query_indices);
+      std::vector<mysql::Record> server_records =
+          ToRecordVector(record_batch, server_query_indices);
+      std::vector<Matcher<mysql::Record>> expected_matchers(kNumConnections,
+                                                            EqMySQLRecord(kRecordInit));
+
+      EXPECT_THAT(client_records, UnorderedElementsAreArray(expected_matchers));
+      EXPECT_THAT(server_records, UnorderedElementsAreArray(expected_matchers));
     }
   }
 }
