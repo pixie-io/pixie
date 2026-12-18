@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 #include <absl/strings/str_replace.h>
 
@@ -50,6 +51,7 @@ using ::px::stirling::testing::GetTargetRecords;
 using ::px::stirling::testing::SocketTraceBPFTestFixture;
 
 using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::Eq;
 using ::testing::Field;
 using ::testing::HasSubstr;
@@ -68,7 +70,8 @@ class MongoDBTraceTest : public SocketTraceBPFTestFixture</* TClientSideTracing 
  protected:
   MongoDBTraceTest() {
     Init();
-    PX_CHECK_OK(mongodb_server_.Run(std::chrono::seconds{120}));
+    PX_CHECK_OK(mongodb_server_.Run(std::chrono::seconds{120}, /*options=*/{},
+                                    {"--networkMessageCompressors=snappy,zstd,zlib"}));
   }
 
   void RunMongoDBClient() {
@@ -128,12 +131,25 @@ TEST_F(MongoDBTraceTest, Capture) {
   mongodb::Record opMsgUpdate = RecordOpMsg("update", "ok: {$numberDouble: 1.0}", "bar", "ok");
   mongodb::Record opMsgFind2 = RecordOpMsg("find", "cursor", "find", "bar");
   mongodb::Record opMsgDelete = RecordOpMsg("delete", "ok: {$numberDouble: 1.0}", "bar", "ok");
+  mongodb::Record opCompressedInsert =
+      RecordOpMsg("insert", "ok: {$numberDouble: 1.0}", "zlib_item", "ok");
+  mongodb::Record opCompressedFind = RecordOpMsg("find", "cursor", "zlib_item", "zlib_item");
+  mongodb::Record opCompressedPing = RecordOpMsg("ping", "ok: {$numberDouble: 1.0}", "ping", "ok");
 
   EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opMsgInsert)));
   EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opMsgFind1)));
   EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opMsgUpdate)));
   EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opMsgFind2)));
   EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opMsgDelete)));
+  EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opCompressedInsert)));
+  EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opCompressedFind)));
+  EXPECT_THAT(server_records, Contains(EqMongoDBRecord(opCompressedPing)));
+  EXPECT_THAT(
+      server_records,
+      Contains(Field(&protocols::mongodb::Record::req,
+                     AllOf(Field(&protocols::mongodb::Frame::op_msg_type, Eq("OP_COMPRESSED")),
+                           Field(&protocols::mongodb::Frame::frame_body,
+                                 HasSubstr("\"status\":\"malformed_payload\""))))));
 }
 
 }  // namespace stirling
