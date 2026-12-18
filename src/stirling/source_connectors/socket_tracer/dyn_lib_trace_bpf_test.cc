@@ -48,7 +48,26 @@ using ::px::stirling::testing::SocketTraceBPFTestFixture;
 
 using ::testing::UnorderedElementsAre;
 
-using DynLibTraceTest = SocketTraceBPFTestFixture</* TClientSideTracing */ true>;
+class DynLibTraceTest : public SocketTraceBPFTestFixture</* TClientSideTracing */ true> {
+ protected:
+  void SetUp() override {
+    orig_rescan_for_dlopen_ = FLAGS_stirling_rescan_for_dlopen;
+    orig_backoff_factor_ = FLAGS_stirling_rescan_exp_backoff_factor;
+    FLAGS_stirling_rescan_for_dlopen = true;
+    FLAGS_stirling_rescan_exp_backoff_factor = 1.0;
+    SocketTraceBPFTestFixture::SetUp();
+  }
+
+  void TearDown() override {
+    SocketTraceBPFTestFixture::TearDown();
+    FLAGS_stirling_rescan_for_dlopen = orig_rescan_for_dlopen_;
+    FLAGS_stirling_rescan_exp_backoff_factor = orig_backoff_factor_;
+  }
+
+ private:
+  bool orig_rescan_for_dlopen_ = false;
+  double orig_backoff_factor_ = 2.0;
+};
 
 //-----------------------------------------------------------------------------
 // Test Scenarios
@@ -78,11 +97,6 @@ Commercial support is available at
 <a href... [TRUNCATED])";
 
 TEST_F(DynLibTraceTest, TraceDynLoadedOpenSSL) {
-  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_for_dlopen, true);
-  PX_SET_FOR_SCOPE(FLAGS_stirling_rescan_exp_backoff_factor, 1.0);
-
-  // Note that stirling is deployed before starting this test.
-
   // Makes the test run much faster.
   FLAGS_stirling_disable_self_tracing = true;
 

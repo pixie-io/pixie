@@ -23,7 +23,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
+#include <thread>
 #include <utility>
 
 #include <absl/container/flat_hash_map.h>
@@ -360,7 +362,6 @@ const auto kProbeSpecs = MakeArray<bpf_tools::KProbeSpec>({
     {"recvmmsg", ProbeType::kReturn, "syscall__probe_ret_recvmmsg"},
     {"close", ProbeType::kEntry, "syscall__probe_entry_close"},
     {"close", ProbeType::kReturn, "syscall__probe_ret_close"},
-    {"mmap", ProbeType::kEntry, "syscall__probe_entry_mmap"},
     {"sock_alloc", ProbeType::kReturn, "probe_ret_sock_alloc", /*is_syscall*/ false},
     {"tcp_v4_connect", ProbeType::kEntry, "probe_entry_populate_active_connect_sock",
      /*is_syscall*/ false},
@@ -384,52 +385,66 @@ const auto kProbeSpecs = MakeArray<bpf_tools::KProbeSpec>({
          "sock_recvmsg", ProbeType::kEntry, "probe_entry_socket_recvmsg", false, true})},
 });
 
+const bpf_tools::KProbeSpec kMMapProbeSpec{"mmap", ProbeType::kEntry, "syscall__probe_entry_mmap"};
+
 using bpf_tools::PerfBufferSizeCategory;
 
-namespace {
-// Resize each category of perf buffers such that it doesn't exceed a maximum size across all cpus.
-template <size_t N>
-void ResizePerfBufferSpecs(std::array<bpf_tools::PerfBufferSpec, N>* perf_buffer_specs,
-                           const std::map<PerfBufferSizeCategory, size_t>& category_maximums) {
+std::vector<bpf_tools::KProbeSpec> SocketTraceConnector::InitKProbeSpecs() {
+  std::vector<bpf_tools::KProbeSpec> specs(kProbeSpecs.begin(), kProbeSpecs.end());
+  if (FLAGS_stirling_rescan_for_dlopen) {
+    specs.push_back(kMMapProbeSpec);
+  }
+  return specs;
+}
+
+void SocketTraceConnector::ResizePerfBufferSpecs(
+    std::vector<bpf_tools::PerfBufferSpec>* perf_buffer_specs,
+    const std::map<PerfBufferSizeCategory, size_t>& category_maximums, size_t ncpus) {
+  DCHECK_GT(ncpus, 0U);
+
   std::map<PerfBufferSizeCategory, size_t> category_sizes;
   for (const auto& spec : *perf_buffer_specs) {
-    category_sizes[spec.size_category] += spec.size_bytes;
+    category_sizes[spec.size_category] += static_cast<size_t>(std::max(spec.size_bytes, 1));
   }
 
-  const int kNCPUs = get_nprocs_conf();
   // Factor to multiply on both sides of division, to avoid float/double division.
-  const size_t kDivisorFactor = 100;
+  constexpr size_t kDivisorFactor = 100;
   std::map<PerfBufferSizeCategory, size_t> category_divisor;
   for (const auto& [category, size] : category_sizes) {
     auto max_it = category_maximums.find(category);
     DCHECK(max_it != category_maximums.end());
 
-    auto max_per_cpu = max_it->second / kNCPUs;
-
-    if (size < max_per_cpu) {
+    const size_t max_per_cpu = max_it->second / ncpus;
+    if (size <= max_per_cpu) {
       category_divisor[category] = kDivisorFactor;
+    } else if (max_per_cpu == 0) {
+      category_divisor[category] = size * kDivisorFactor;
     } else {
       category_divisor[category] = IntRoundUpDivide(size * kDivisorFactor, max_per_cpu);
     }
   }
+
   // Clear category sizes so we can print out the total buffer sizes at the end.
   category_sizes.clear();
   for (auto& spec : *perf_buffer_specs) {
     auto divisor_it = category_divisor.find(spec.size_category);
     DCHECK(divisor_it != category_divisor.end());
-    spec.size_bytes = IntRoundUpDivide(spec.size_bytes * kDivisorFactor, divisor_it->second);
-    category_sizes[spec.size_category] += spec.size_bytes;
+    const size_t raw_bytes = static_cast<size_t>(std::max(spec.size_bytes, 1));
+    spec.size_bytes = static_cast<int>(
+        std::max<size_t>(1, IntRoundUpDivide(raw_bytes * kDivisorFactor, divisor_it->second)));
+    category_sizes[spec.size_category] += static_cast<size_t>(spec.size_bytes);
   }
   for (const auto& [category, size] : category_sizes) {
     LOG(INFO) << absl::Substitute("Total perf buffer usage for $0 buffers across all cpus: $1",
-                                  magic_enum::enum_name(category), size * kNCPUs);
+                                  magic_enum::enum_name(category), size * ncpus);
   }
 }
-}  // namespace
 
-auto SocketTraceConnector::InitPerfBufferSpecs() {
-  const size_t ncpus = get_nprocs_conf();
+std::vector<bpf_tools::PerfBufferSpec> SocketTraceConnector::InitPerfBufferSpecs() {
+  return InitPerfBufferSpecs(get_nprocs_conf());
+}
 
+std::vector<bpf_tools::PerfBufferSpec> SocketTraceConnector::InitPerfBufferSpecs(size_t ncpus) {
   double cpu_scaling_factor = (1 + FLAGS_stirling_socket_tracer_percpu_bw_scaling_factor) /
                               (ncpus + FLAGS_stirling_socket_tracer_percpu_bw_scaling_factor);
   LOG(INFO) << absl::Substitute("Initializing perf buffers with ncpus=$0 and scaling_factor=$1",
@@ -443,17 +458,17 @@ auto SocketTraceConnector::InitPerfBufferSpecs() {
       static_cast<int>(FLAGS_stirling_socket_tracer_target_control_bw_percpu * kSecondsPerPeriod *
                        cpu_scaling_factor);
 
-  const int kMaxTotalDataSize =
-      static_cast<int64_t>(FLAGS_stirling_socket_tracer_max_total_bw_overprovision_factor *
-                           FLAGS_stirling_socket_tracer_max_total_data_bw * kSecondsPerPeriod);
-  const int kMaxTotalControlSize =
-      static_cast<int64_t>(FLAGS_stirling_socket_tracer_max_total_bw_overprovision_factor *
-                           FLAGS_stirling_socket_tracer_max_total_control_bw * kSecondsPerPeriod);
+  const size_t kMaxTotalDataSize =
+      static_cast<size_t>(FLAGS_stirling_socket_tracer_max_total_bw_overprovision_factor *
+                          FLAGS_stirling_socket_tracer_max_total_data_bw * kSecondsPerPeriod);
+  const size_t kMaxTotalControlSize =
+      static_cast<size_t>(FLAGS_stirling_socket_tracer_max_total_bw_overprovision_factor *
+                          FLAGS_stirling_socket_tracer_max_total_control_bw * kSecondsPerPeriod);
   std::map<PerfBufferSizeCategory, size_t> category_maximums(
       {{PerfBufferSizeCategory::kData, kMaxTotalDataSize},
        {PerfBufferSizeCategory::kControl, kMaxTotalControlSize}});
 
-  auto specs = MakeArray<bpf_tools::PerfBufferSpec>({
+  std::vector<bpf_tools::PerfBufferSpec> specs = {
       // For data events. The order must be consistent with output tables.
       {"socket_data_events", HandleDataEvent, HandleDataEventLoss, this, kTargetDataBufferSize,
        PerfBufferSizeCategory::kData},
@@ -462,18 +477,23 @@ auto SocketTraceConnector::InitPerfBufferSpecs() {
        kTargetControlBufferSize, PerfBufferSizeCategory::kControl},
       {"conn_stats_events", HandleConnStatsEvent, HandleConnStatsEventLoss, this,
        kTargetControlBufferSize, PerfBufferSizeCategory::kControl},
-      {"mmap_events", HandleMMapEvent, HandleMMapEventLoss, this, kTargetControlBufferSize / 10,
-       PerfBufferSizeCategory::kControl},
-      {"go_grpc_events", HandleHTTP2Event, HandleHTTP2EventLoss, this, kTargetDataBufferSize,
-       PerfBufferSizeCategory::kData},
-      {"grpc_c_events", HandleGrpcCEvent, HandleGrpcCDataLoss, this, kTargetDataBufferSize,
-       PerfBufferSizeCategory::kData},
-      {"grpc_c_header_events", HandleGrpcCHeaderEvent, HandleGrpcCHeaderDataLoss, this,
-       kTargetDataBufferSize, PerfBufferSizeCategory::kData},
-      {"grpc_c_close_events", HandleGrpcCCloseEvent, HandleGrpcCCloseDataLoss, this,
-       kTargetDataBufferSize, PerfBufferSizeCategory::kData},
-  });
-  ResizePerfBufferSpecs(&specs, category_maximums);
+  };
+  if (FLAGS_stirling_rescan_for_dlopen) {
+    specs.push_back({"mmap_events", HandleMMapEvent, HandleMMapEventLoss, this,
+                     std::max(1, kTargetControlBufferSize / 10), PerfBufferSizeCategory::kControl});
+  }
+  specs.push_back({"go_grpc_events", HandleHTTP2Event, HandleHTTP2EventLoss, this,
+                   kTargetDataBufferSize, PerfBufferSizeCategory::kData});
+  if (FLAGS_stirling_enable_grpc_c_tracing) {
+    specs.push_back({"grpc_c_events", HandleGrpcCEvent, HandleGrpcCDataLoss, this,
+                     kTargetDataBufferSize, PerfBufferSizeCategory::kData});
+    specs.push_back({"grpc_c_header_events", HandleGrpcCHeaderEvent, HandleGrpcCHeaderDataLoss,
+                     this, kTargetDataBufferSize, PerfBufferSizeCategory::kData});
+    specs.push_back({"grpc_c_close_events", HandleGrpcCCloseEvent, HandleGrpcCCloseDataLoss, this,
+                     kTargetDataBufferSize, PerfBufferSizeCategory::kData});
+  }
+
+  ResizePerfBufferSpecs(&specs, category_maximums, ncpus);
   return specs;
 }
 
@@ -517,12 +537,13 @@ Status SocketTraceConnector::InitBPF() {
   };
   PX_RETURN_IF_ERROR(bcc_->InitBPFProgram(socket_trace_bcc_script, defines));
 
-  PX_RETURN_IF_ERROR(bcc_->AttachKProbes(kProbeSpecs));
-  LOG(INFO) << absl::Substitute("Number of kprobes deployed = $0", kProbeSpecs.size());
+  const auto kprobe_specs = InitKProbeSpecs();
+  PX_RETURN_IF_ERROR(bcc_->AttachKProbes(ToArrayView(kprobe_specs)));
+  LOG(INFO) << absl::Substitute("Number of kprobes deployed = $0", kprobe_specs.size());
   LOG(INFO) << "Probes successfully deployed.";
 
   const auto perf_buffer_specs = InitPerfBufferSpecs();
-  PX_RETURN_IF_ERROR(bcc_->OpenPerfBuffers(perf_buffer_specs));
+  PX_RETURN_IF_ERROR(bcc_->OpenPerfBuffers(ToArrayView(perf_buffer_specs)));
   LOG(INFO) << absl::Substitute("Number of perf buffers opened = $0", perf_buffer_specs.size());
 
   // Set trace role to BPF probes.
@@ -599,6 +620,9 @@ Status SocketTraceConnector::InitImpl() {
 }
 
 void SocketTraceConnector::InitContextImpl(ConnectorContext* ctx) {
+  while (uprobe_mgr_.ThreadsRunning()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   std::thread thread = RunDeployUProbesThread(ctx->GetUPIDs());
 
   // On the first context, we want to make sure all uprobes deploy before returning.
@@ -614,6 +638,7 @@ Status SocketTraceConnector::StopImpl() {
 
   // Wait for all threads to finish.
   while (uprobe_mgr_.ThreadsRunning()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
   // Must call Close() after attach_uprobes_thread_ has joined,

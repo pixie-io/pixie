@@ -17,16 +17,17 @@
  */
 
 #include "src/stirling/source_connectors/perf_profiler/perf_profile_connector.h"
-#include "src/stirling/source_connectors/perf_profiler/symbolizers/java_symbolizer.h"
 
 #include <sys/sysinfo.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "src/stirling/bpf_tools/macros.h"
+#include "src/stirling/source_connectors/perf_profiler/symbolizers/java_symbolizer.h"
 
 OBJ_STRVIEW(profiler_bcc_script, profiler);
 
@@ -44,6 +45,9 @@ DEFINE_uint32(stirling_profiler_stack_trace_sample_period_ms, 11,
 // Scaling factor is sized to avoid hash table collisions and timing variations.
 DEFINE_double(stirling_profiler_stack_trace_size_factor, 3.0,
               "Scaling factor to apply to Profiler's eBPF stack trace map sizes");
+DEFINE_uint32(stirling_profiler_max_stack_traces, 0,
+              "Maximum number of unique stack trace entries per BPF stack trace map "
+              "(0 = uncapped).");
 
 // Scaling factor for perf buffer to account for timing variations.
 // This factor is smaller than the stack trace scaling factor because there is no need to account
@@ -80,6 +84,20 @@ PerfProfileConnector::PerfProfileConnector(std::string_view source_name)
   DCHECK(sampling_period_ >= stack_trace_sampling_period_);
 }
 
+PerfProfileConnector::StackTraceMapParams PerfProfileConnector::ComputeStackTraceMapParams(
+    int32_t expected_stack_traces, double overprovision_factor, uint32_t max_stack_traces) {
+  const uint32_t expected_u32 = static_cast<uint32_t>(std::max(expected_stack_traces, 0));
+  const uint32_t uncapped_stack_traces =
+      std::max<uint32_t>(expected_u32, static_cast<uint32_t>(overprovision_factor * expected_u32));
+  const uint32_t provisioned_stack_traces =
+      (max_stack_traces > 0)
+          ? std::max<uint32_t>(expected_u32, std::min(uncapped_stack_traces, max_stack_traces))
+          : uncapped_stack_traces;
+  const int32_t overrun_threshold = static_cast<int32_t>(
+      (static_cast<int64_t>(expected_stack_traces) + provisioned_stack_traces) / 2);
+  return {provisioned_stack_traces, overrun_threshold};
+}
+
 Status PerfProfileConnector::InitImpl() {
   sampling_freq_mgr_.set_period(sampling_period_);
   push_freq_mgr_.set_period(push_period_);
@@ -98,16 +116,11 @@ Status PerfProfileConnector::InitImpl() {
   expected_stack_traces_ = ncpus * expected_stack_traces_per_cpu;
 
   // Include some margin to ensure that hash collisions and data races do not cause data drop:
-  const double stack_traces_overprovision_factor = FLAGS_stirling_profiler_stack_trace_size_factor;
-
-  // Compute the size of the stack traces map.
-  const int32_t provisioned_stack_traces =
-      static_cast<int32_t>(stack_traces_overprovision_factor * expected_stack_traces_);
-
-  // A threshold for checking that we've overrun the maps.
-  // This should be higher than expected_stack_traces due to timing variations,
-  // but it should be lower than provisioned_stack_traces.
-  const int32_t overrun_threshold = (expected_stack_traces_ + provisioned_stack_traces) / 2;
+  const StackTraceMapParams map_params = ComputeStackTraceMapParams(
+      expected_stack_traces_, FLAGS_stirling_profiler_stack_trace_size_factor,
+      FLAGS_stirling_profiler_max_stack_traces);
+  const uint32_t provisioned_stack_traces = map_params.provisioned_stack_traces;
+  const int32_t overrun_threshold = map_params.overrun_threshold;
 
   // Compute the size of the perf buffers.
   const double perf_buffer_overprovision_factor = FLAGS_stirling_profiler_perf_buffer_size_factor;

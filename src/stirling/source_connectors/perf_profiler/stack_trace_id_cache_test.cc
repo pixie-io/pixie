@@ -18,10 +18,44 @@
 
 #include <gtest/gtest.h>
 
+#include "src/stirling/source_connectors/perf_profiler/perf_profile_connector.h"
 #include "src/stirling/source_connectors/perf_profiler/stack_trace_id_cache.h"
 
 namespace px {
 namespace stirling {
+
+TEST(PerfProfileConnectorSizingTest, StackTraceMapParamsUncappedDefaultAndClampedCap) {
+  EXPECT_EQ(FLAGS_stirling_profiler_max_stack_traces, 0U);
+
+  // 32 CPUs @ 2ms over a 30s window -> 15000 * 32 = 480000 expected stack traces.
+  // Default max_stack_traces = 0 keeps full 3x overprovisioning (1440000 buckets).
+  {
+    const int32_t expected = 32 * 15000;
+    const auto params = PerfProfileConnector::ComputeStackTraceMapParams(expected, 3.0, /*max*/ 0);
+    EXPECT_EQ(params.provisioned_stack_traces, 1440000U);
+    EXPECT_EQ(params.overrun_threshold, 960000);
+  }
+
+  // When an explicit cap > expected is configured, provisioned_stack_traces honors the cap and
+  // overrun_threshold uses provisioned_stack_traces consistently.
+  {
+    const int32_t expected = 32 * 2728;  // 87296
+    const auto params =
+        PerfProfileConnector::ComputeStackTraceMapParams(expected, 3.0, /*max*/ 131072);
+    EXPECT_EQ(params.provisioned_stack_traces, 131072U);
+    EXPECT_EQ(params.overrun_threshold, (expected + 131072) / 2);
+  }
+
+  // When an explicit cap < expected is configured, provisioned_stack_traces never drops below
+  // expected_stack_traces.
+  {
+    const int32_t expected = 32 * 2728;  // 87296
+    const auto params =
+        PerfProfileConnector::ComputeStackTraceMapParams(expected, 3.0, /*max*/ 65536);
+    EXPECT_EQ(params.provisioned_stack_traces, static_cast<uint32_t>(expected));
+    EXPECT_EQ(params.overrun_threshold, expected);
+  }
+}
 
 TEST(StackTraceIDCache, Basic) {
   StackTraceIDCache stack_trace_ids;

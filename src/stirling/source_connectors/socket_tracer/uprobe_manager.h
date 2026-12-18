@@ -388,10 +388,12 @@ class UProbeManager {
   int DeployGrpcCUProbes(const absl::flat_hash_set<md::UPID>& pids);
   // We hash grpc-c libraries to know its version.
   // For further explanation see the definition of kGrpcCMD5HashToVersion.
-  StatusOr<std::string> MD5onFile(const std::string& file);
+  static StatusOr<std::string> MD5onFile(const std::string& file);
   StatusOr<int> AttachGrpcCUProbesOnDynamicPythonLib(uint32_t pid);
 
   static StatusOr<std::array<UProbeTmpl, 6>> GetNodeOpensslUProbeTmpls(const SemVer& ver);
+
+  friend class SocketTraceConnectorFriend;
 
   // Probes for OpenSSL tracing.
   inline static const auto kOpenSSLUProbes = MakeArray<bpf_tools::UProbeSpec>({
