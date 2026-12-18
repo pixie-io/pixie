@@ -18,11 +18,22 @@
 
 #include "src/stirling/bpf_tools/bcc_wrapper.h"
 
+#include <bcc/bcc_syms.h>
+#ifdef STT_GNU_IFUNC
+#undef STT_GNU_IFUNC
+#endif
+#ifdef DECLARE_ERROR
+#undef DECLARE_ERROR
+#endif
+
 #include <linux/perf_event.h>
 #include <sys/mount.h>
 
+#include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <string>
+#include <utility>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -214,6 +225,17 @@ Status BCCWrapperImpl::AttachUProbe(const UProbeSpec& probe) {
   DCHECK((probe.symbol.empty() && probe.address != 0) ||
          (!probe.symbol.empty() && probe.address == 0))
       << "Exactly one of 'symbol' and 'address' must be specified.";
+
+  uint64_t resolved_offset = 0;
+  bcc_symbol sym = {};
+  if (bcc_resolve_symname(probe.binary_path.c_str(), probe.symbol.c_str(), probe.address, -1,
+                          nullptr, &sym) == 0) {
+    resolved_offset = sym.offset;
+    if (sym.module != nullptr) {
+      ::free(const_cast<char*>(sym.module));
+    }
+  }
+
   auto status = bpf_.attach_uprobe(
       probe.binary_path, probe.symbol, std::string(probe.probe_fn), probe.address,
       static_cast<bpf_probe_attach_type>(probe.attach_type), probe.pid);
@@ -222,7 +244,7 @@ Status BCCWrapperImpl::AttachUProbe(const UProbeSpec& probe) {
   }
 
   if (status.ok()) {
-    uprobes_.push_back(probe);
+    uprobes_.push_back(AttachedUProbe{probe, resolved_offset});
     ++num_attached_uprobes_;
   }
   return Status::OK();
@@ -302,15 +324,47 @@ Status BCCWrapperImpl::DetachKProbe(const KProbeSpec& probe) {
   return Status::OK();
 }
 
-Status BCCWrapperImpl::DetachUProbe(const UProbeSpec& probe) {
+Status BCCWrapperImpl::DetachAttachedUProbe(const AttachedUProbe& attached) {
+  const UProbeSpec& probe = attached.spec;
   VLOG(1) << "Detaching uprobe " << probe.ToString();
 
-  if (fs::Exists(probe.binary_path)) {
-    PX_RETURN_IF_ERROR(bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address,
-                                          static_cast<bpf_probe_attach_type>(probe.attach_type),
-                                          probe.pid));
+  const auto attach_type = static_cast<bpf_probe_attach_type>(probe.attach_type);
+  if (fs::Exists(probe.binary_path) || attached.offset == 0) {
+    PX_RETURN_IF_ERROR(
+        bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address, attach_type, probe.pid));
+  } else {
+    // When probe.binary_path (e.g. /proc/<exited_pid>/root/...) no longer exists on disk,
+    // passing an empty symbol with the physical file offset resolved at attach time allows
+    // BCC's BPF::detach_uprobe() to look up and close the open perf_event_fd and remove the
+    // tracefs uprobe_events entry without opening the missing file.
+    PX_RETURN_IF_ERROR(bpf_.detach_uprobe(probe.binary_path, /*symbol*/ "", attached.offset,
+                                          attach_type, probe.pid));
   }
   --num_attached_uprobes_;
+  return Status::OK();
+}
+
+Status BCCWrapperImpl::DetachUProbe(const UProbeSpec& probe) {
+  auto matches_spec = [&probe](const AttachedUProbe& entry) {
+    return entry.spec.binary_path == probe.binary_path && entry.spec.symbol == probe.symbol &&
+           entry.spec.address == probe.address && entry.spec.pid == probe.pid &&
+           entry.spec.attach_type == probe.attach_type;
+  };
+
+  for (auto it = uprobes_.rbegin(); it != uprobes_.rend(); ++it) {
+    if (matches_spec(*it)) {
+      AttachedUProbe attached = std::move(*it);
+      uprobes_.erase(std::next(it).base());
+      return DetachAttachedUProbe(attached);
+    }
+  }
+
+  if (probe.is_optional) {
+    return Status::OK();
+  }
+  PX_RETURN_IF_ERROR(bpf_.detach_uprobe(probe.binary_path, probe.symbol, probe.address,
+                                        static_cast<bpf_probe_attach_type>(probe.attach_type),
+                                        probe.pid));
   return Status::OK();
 }
 
@@ -332,8 +386,8 @@ void BCCWrapperImpl::DetachKProbes() {
 }
 
 void BCCWrapperImpl::DetachUProbes() {
-  for (const auto& p : uprobes_) {
-    auto res = DetachUProbe(p);
+  for (const auto& attached : uprobes_) {
+    auto res = DetachAttachedUProbe(attached);
     LOG_IF(ERROR, !res.ok()) << res.msg();
   }
   uprobes_.clear();

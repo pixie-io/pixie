@@ -126,6 +126,12 @@ class BCCWrapper {
   virtual Status AttachUProbe(const UProbeSpec& probe) = 0;
 
   /**
+   * Detach a single uprobe previously attached via AttachUProbe.
+   * Succeeds even if probe.binary_path (e.g. /proc/<exited_pid>/root/...) no longer exists.
+   */
+  virtual Status DetachUProbe(const UProbeSpec& probe) = 0;
+
+  /**
    * Attach a single tracepoint
    * @param probe Specifications of the tracepoint (attach point, trace function, etc.).
    * @return Error if probe fails to attach.
@@ -287,6 +293,7 @@ class BCCWrapperImpl : public BCCWrapper {
                         bool always_infer_task_struct_offsets = false) override;
   Status AttachKProbe(const KProbeSpec& probe) override;
   Status AttachUProbe(const UProbeSpec& probe) override;
+  Status DetachUProbe(const UProbeSpec& probe) override;
   Status AttachTracepoint(const TracepointSpec& probe) override;
   Status AttachSamplingProbe(const SamplingProbeSpec& probe) override;
   Status OpenPerfBuffer(const PerfBufferSpec& perf_buffer) override;
@@ -312,8 +319,13 @@ class BCCWrapperImpl : public BCCWrapper {
  private:
   FRIEND_TEST(BCCWrapperTest, DetachUProbe);
 
+  struct AttachedUProbe {
+    UProbeSpec spec;
+    uint64_t offset = 0;
+  };
+
   Status DetachKProbe(const KProbeSpec& probe);
-  Status DetachUProbe(const UProbeSpec& probe);
+  Status DetachAttachedUProbe(const AttachedUProbe& attached);
   Status DetachTracepoint(const TracepointSpec& probe);
   Status DetachPerfEvent(const PerfEventSpec& perf_event);
 
@@ -329,7 +341,7 @@ class BCCWrapperImpl : public BCCWrapper {
   std::string GetKProbeTargetName(const KProbeSpec& probe);
 
   std::vector<KProbeSpec> kprobes_;
-  std::vector<UProbeSpec> uprobes_;
+  std::vector<AttachedUProbe> uprobes_;
   std::vector<TracepointSpec> tracepoints_;
   std::vector<PerfEventSpec> perf_events_;
 
@@ -393,6 +405,7 @@ class ReplayingBCCWrapperImpl : public BCCWrapper {
   }
   Status AttachKProbe(const KProbeSpec&) override { return Status::OK(); }
   Status AttachUProbe(const UProbeSpec&) override { return Status::OK(); }
+  Status DetachUProbe(const UProbeSpec&) override { return Status::OK(); }
   Status AttachTracepoint(const TracepointSpec&) override { return Status::OK(); }
   Status AttachSamplingProbe(const SamplingProbeSpec&) override { return Status::OK(); }
   Status AttachPerfEvent(const PerfEventSpec&) override { return Status::OK(); }

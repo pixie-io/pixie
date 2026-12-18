@@ -17,13 +17,18 @@
  */
 
 #include <unistd.h>
+
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <thread>
-#include "src/stirling/bpf_tools/bcc_wrapper.h"
+
+#include <absl/strings/match.h>
 
 #include "src/common/fs/fs_wrapper.h"
 #include "src/common/system/system.h"
 #include "src/common/testing/testing.h"
+#include "src/stirling/bpf_tools/bcc_wrapper.h"
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/obj_tools/address_converter.h"
 #include "src/stirling/obj_tools/testdata/cc/test_exe_fixture.h"
@@ -94,33 +99,68 @@ TEST(BCCWrapperTest, InitWithTaskStructResolver) {
 }
 
 TEST(BCCWrapperTest, DetachUProbe) {
-  TestExeWrapper test_exe;
+  auto count_perf_event_fds = []() -> int64_t {
+    int64_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+      auto link_or = fs::ReadSymlink(entry.path());
+      if (link_or.ok() && absl::StrContains(link_or.ValueOrDie().string(), "perf_event")) {
+        ++count;
+      }
+    }
+    return count;
+  };
 
   BCCWrapperImpl bcc_wrapper;
   ASSERT_OK(bcc_wrapper.InitBPFProgram(kBCCProgram));
 
-  UProbeSpec spec = {
-      .binary_path = test_exe.path(),
-      .symbol = "CanYouFindThis",
-      .probe_fn = "foo",
-  };
+  const int64_t baseline_perf_fds = count_perf_event_fds();
 
   {
+    TestExeWrapper test_exe;
+    UProbeSpec spec = {
+        .binary_path = test_exe.path(),
+        .symbol = "CanYouFindThis",
+        .probe_fn = "foo",
+    };
+
     ASSERT_OK(bcc_wrapper.AttachUProbe(spec));
     EXPECT_EQ(1, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds + 1, count_perf_event_fds());
 
     ASSERT_OK(bcc_wrapper.DetachUProbe(spec));
     EXPECT_EQ(0, bcc_wrapper.num_attached_probes());
-  }
+    EXPECT_EQ(baseline_perf_fds, count_perf_event_fds());
 
-  {
+    // Remove the binary and verify DetachUProbe still closes perf_event_fd and removes the probe.
     ASSERT_OK(bcc_wrapper.AttachUProbe(spec));
     EXPECT_EQ(1, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds + 1, count_perf_event_fds());
 
-    // Remove the binary.
     ASSERT_OK(fs::Remove(test_exe.path()));
     ASSERT_OK(bcc_wrapper.DetachUProbe(spec));
     EXPECT_EQ(0, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds, count_perf_event_fds());
+  }
+
+  // Verify Close() (DetachUProbes()) also detaches uprobes whose /proc/<pid>/root/... or on-disk
+  // binary path disappeared after attachment.
+  {
+    TestExeWrapper test_exe;
+    UProbeSpec spec = {
+        .binary_path = test_exe.path(),
+        .symbol = "CanYouFindThis",
+        .probe_fn = "foo",
+    };
+
+    ASSERT_OK(bcc_wrapper.AttachUProbe(spec));
+    EXPECT_EQ(1, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds + 1, count_perf_event_fds());
+
+    ASSERT_OK(fs::Remove(test_exe.path()));
+    bcc_wrapper.Close();
+    EXPECT_EQ(0, bcc_wrapper.num_attached_probes());
+    EXPECT_EQ(baseline_perf_fds, count_perf_event_fds());
   }
 }
 
