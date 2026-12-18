@@ -86,6 +86,44 @@ TEST(AMQPFrameDecoderTest, TestFindFrameBoundaryValid) {
   EXPECT_EQ(n_pos, 2);  // 2nd byte of frame is heartbeat
 }
 
+TEST(AMQPFrameDecoderTest, TestTruncatedMethodPayloadDoesNotCrash) {
+  // Connection.Tune (class=10, method=30) requires 4 + 8 = 12 payload bytes,
+  // but payload_size is 11 followed by frame-end 0xCE.
+  std::string buf(
+      "\x01\x00\x00\x00\x00\x00\x0b"
+      "\x00\x0a\x00\x1e\x07\xff\x00\x02\x00\x00\x00"
+      "\xce",
+      19);
+  std::string_view input(buf);
+  Frame packet;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &input, &packet), ParseState::kInvalid);
+}
+
+TEST(AMQPFrameDecoderTest, TestUnparsedMethodPayloadAdvancesBufferCleanly) {
+  // Unknown class=85 (Confirm.Select) with 5-byte payload followed by a valid heartbeat frame.
+  std::string buf(
+      "\x01\x00\x01\x00\x00\x00\x05\x00\x55\x00\x0a\x00\xce"
+      "\x08\x00\x00\x00\x00\x00\x00\xce",
+      21);
+  std::string_view input(buf);
+  Frame first;
+  ASSERT_EQ(ParseFrame(message_type_t::kRequest, &input, &first), ParseState::kSuccess);
+  EXPECT_EQ(first.payload_size, 5U);
+  ASSERT_EQ(input.size(), 8U);
+
+  Frame second;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &input, &second), ParseState::kSuccess);
+  EXPECT_THAT(input, IsEmpty());
+}
+
+TEST(AMQPFrameDecoderTest, TestExtractNthBitOnEmptyPayloadReturnsInvalid) {
+  // Channel.Flow (class=20, method=20) with payload_size=4 leaves 0 bytes before ExtractNthBit.
+  std::string buf("\x01\x00\x01\x00\x00\x00\x04\x00\x14\x00\x14\xce", 12);
+  std::string_view input(buf);
+  Frame packet;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &input, &packet), ParseState::kInvalid);
+}
+
 }  // namespace amqp
 }  // namespace protocols
 }  // namespace stirling

@@ -42,6 +42,9 @@ StatusOr<std::string> ExtractLongString(BinaryDecoder* decoder) {
 
 StatusOr<bool> ExtractNthBit(BinaryDecoder* decoder, int n) {
   // Extract Value at Nth bit
+  if (decoder->eof()) {
+    return error::Internal("Insufficient number of bytes.");
+  }
   return decoder->Buf()[0] >> n & 1;
 }
 

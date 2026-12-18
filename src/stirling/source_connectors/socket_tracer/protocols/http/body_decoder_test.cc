@@ -238,6 +238,36 @@ TEST_P(ChunkedDecoderTest, Trailers) {
   EXPECT_EQ(body, "");
 }
 
+TEST_P(ChunkedDecoderTest, OverflowChunkLengthDoesNotUnderflowBuffer) {
+  auto params = GetParam();
+  for (std::string_view hdr :
+       {std::string_view("FFFFFFFFFFFFFFFE\r\nabcd"), std::string_view("FFFFFFFFFFFFFFFF\r\nabcd"),
+        std::string_view("4000000000000000\r\nabcd")}) {
+    std::string heap_buf(hdr);
+    std::string_view body(heap_buf);
+    std::string out;
+    size_t body_size = 0;
+    ParseState result = ParseChunked(&body, kBodySizeLimitBytes, &out, &body_size);
+
+    EXPECT_EQ(result,
+              params.use_pico_chunked_decoder ? ParseState::kNeedsMoreData : ParseState::kInvalid);
+    EXPECT_EQ(out, "");
+    EXPECT_EQ(body, heap_buf);
+  }
+}
+
+TEST_P(ChunkedDecoderTest, RealisticIncompleteLargeChunkNeedsMoreData) {
+  std::string heap_buf("100000\r\npartial chunk payload");
+  std::string_view body(heap_buf);
+  std::string out;
+  size_t body_size = 0;
+  ParseState result = ParseChunked(&body, kBodySizeLimitBytes, &out, &body_size);
+
+  EXPECT_EQ(result, ParseState::kNeedsMoreData);
+  EXPECT_EQ(out, "");
+  EXPECT_EQ(body, heap_buf);
+}
+
 }  // namespace http
 }  // namespace protocols
 }  // namespace stirling

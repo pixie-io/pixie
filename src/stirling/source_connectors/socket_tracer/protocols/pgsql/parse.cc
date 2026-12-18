@@ -72,14 +72,21 @@ Status ParseStartupMessage(std::string_view* buf, StartupMessage* msg) {
   PX_ASSIGN_OR_RETURN(msg->proto_ver.major, decoder.ExtractBEInt<int16_t>());
   PX_ASSIGN_OR_RETURN(msg->proto_ver.minor, decoder.ExtractBEInt<int16_t>());
 
-  const size_t kHeaderSize = 2 * sizeof(int32_t);
+  constexpr int32_t kHeaderSize = 2 * sizeof(int32_t);
+  if (msg->len < kHeaderSize) {
+    return error::InvalidArgument("Invalid startup message length");
+  }
 
-  if (decoder.BufSize() < msg->len - kHeaderSize) {
+  const size_t payload_len = static_cast<size_t>(msg->len - kHeaderSize);
+  if (decoder.BufSize() < payload_len) {
     return error::InvalidArgument("Not enough data");
   }
 
-  while (!decoder.eof()) {
-    PX_ASSIGN_OR_RETURN(std::string_view name, decoder.ExtractStringUntil('\0'));
+  PX_ASSIGN_OR_RETURN(std::string_view payload, decoder.ExtractString(payload_len));
+  BinaryDecoder payload_decoder(payload);
+
+  while (!payload_decoder.eof()) {
+    PX_ASSIGN_OR_RETURN(std::string_view name, payload_decoder.ExtractStringUntil('\0'));
     if (name.empty()) {
       // Each name or value is terminated by '\0'. And all name value pairs are terminated by an
       // additional '\0'.
@@ -87,7 +94,7 @@ Status ParseStartupMessage(std::string_view* buf, StartupMessage* msg) {
       // Extracting an empty name means we are at the end of the string.
       break;
     }
-    PX_ASSIGN_OR_RETURN(std::string_view value, decoder.ExtractStringUntil('\0'));
+    PX_ASSIGN_OR_RETURN(std::string_view value, payload_decoder.ExtractStringUntil('\0'));
     if (value.empty()) {
       return error::InvalidArgument("Not enough data");
     }
@@ -129,6 +136,9 @@ Status ParseRowDesc(const RegularMessage& msg, RowDesc* row_desc) {
   BinaryDecoder decoder(msg.payload);
 
   PX_ASSIGN_OR_RETURN(const int16_t field_count, decoder.ExtractBEInt<int16_t>());
+  if (field_count < 0) {
+    return error::Internal("Negative field count: $0", field_count);
+  }
 
   for (int i = 0; i < field_count; ++i) {
     RowDesc::Field field = {};
@@ -154,6 +164,9 @@ Status ParseDataRow(const RegularMessage& msg, DataRow* data_row) {
   BinaryDecoder decoder(msg.payload);
 
   PX_ASSIGN_OR_RETURN(const int16_t field_count, decoder.ExtractBEInt<int16_t>());
+  if (field_count < 0) {
+    return error::Internal("Negative field count: $0", field_count);
+  }
 
   for (int i = 0; i < field_count; ++i) {
     // The length of the column value, in bytes (this count does not include itself). Can be zero.
@@ -161,6 +174,9 @@ Status ParseDataRow(const RegularMessage& msg, DataRow* data_row) {
     if (value_len == kNullValLen) {
       data_row->cols.push_back(std::nullopt);
       continue;
+    }
+    if (value_len < 0) {
+      return error::Internal("Negative column value length: $0", value_len);
     }
     if (value_len == 0) {
       data_row->cols.push_back({});
@@ -184,6 +200,9 @@ Status ParseBindRequest(const RegularMessage& msg, BindRequest* res) {
   PX_ASSIGN_OR_RETURN(res->src_prepared_stat_name, decoder.ExtractStringUntil('\0'));
 
   PX_ASSIGN_OR_RETURN(const int16_t param_fmt_code_count, decoder.ExtractBEInt<int16_t>());
+  if (param_fmt_code_count < 0) {
+    return error::Internal("Negative parameter format code count: $0", param_fmt_code_count);
+  }
 
   std::vector<FmtCode> param_fmt_codes;
   param_fmt_codes.reserve(param_fmt_code_count);
@@ -194,6 +213,9 @@ Status ParseBindRequest(const RegularMessage& msg, BindRequest* res) {
   }
 
   PX_ASSIGN_OR_RETURN(int16_t param_count, decoder.ExtractBEInt<int16_t>());
+  if (param_count < 0) {
+    return error::Internal("Negative parameter count: $0", param_count);
+  }
 
   // The number of parameter format codes can be:
   // * 0: There is no parameter; or the format code is the default (TEXT) for all parameter.
@@ -225,6 +247,9 @@ Status ParseBindRequest(const RegularMessage& msg, BindRequest* res) {
       res->params.push_back({FmtCode::kText, std::nullopt});
       continue;
     }
+    if (param_value_len < 0) {
+      return error::Internal("Negative parameter value length: $0", param_value_len);
+    }
 
     PX_ASSIGN_OR_RETURN(std::string_view param_value, decoder.ExtractString(param_value_len));
     const FmtCode code = get_format_code_for_ith_param(i);
@@ -232,6 +257,9 @@ Status ParseBindRequest(const RegularMessage& msg, BindRequest* res) {
   }
 
   PX_ASSIGN_OR_RETURN(const int16_t res_col_fmt_code_count, decoder.ExtractBEInt<int16_t>());
+  if (res_col_fmt_code_count < 0) {
+    return error::Internal("Negative result column format code count: $0", res_col_fmt_code_count);
+  }
 
   for (int i = 0; i < res_col_fmt_code_count; ++i) {
     PX_ASSIGN_OR_RETURN(const int16_t fmt_code, decoder.ExtractBEInt<int16_t>());
@@ -247,6 +275,9 @@ Status ParseParamDesc(const RegularMessage& msg, ParamDesc* param_desc) {
   BinaryDecoder decoder(msg.payload);
 
   PX_ASSIGN_OR_RETURN(const int16_t param_count, decoder.ExtractBEInt<int16_t>());
+  if (param_count < 0) {
+    return error::Internal("Negative parameter count: $0", param_count);
+  }
 
   for (int i = 0; i < param_count; ++i) {
     PX_ASSIGN_OR_RETURN(const int32_t type_oid, decoder.ExtractBEInt<int32_t>());
@@ -266,6 +297,9 @@ Status ParseParse(const RegularMessage& msg, Parse* parse) {
   PX_ASSIGN_OR_RETURN(parse->query, decoder.ExtractStringUntil<char>('\0'));
 
   PX_ASSIGN_OR_RETURN(const int16_t param_type_count, decoder.ExtractBEInt<int16_t>());
+  if (param_type_count < 0) {
+    return error::Internal("Negative parameter type count: $0", param_type_count);
+  }
   for (int i = 0; i < param_type_count; ++i) {
     PX_ASSIGN_OR_RETURN(const int32_t type_oid, decoder.ExtractBEInt<int32_t>());
     parse->param_type_oids.push_back(type_oid);

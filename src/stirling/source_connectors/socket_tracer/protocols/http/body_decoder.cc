@@ -35,7 +35,8 @@ namespace http {
 namespace {
 
 // Length of the CRLF delimiter in HTTP.
-constexpr int kDelimiterLen = 2;
+constexpr size_t kDelimiterLen = 2;
+constexpr size_t kMaxChunkLen = (1ULL << 62) - 1;
 
 /**
  * Extracts the HTTP chunk header, which encodes the chunk length and an optional chunk extension.
@@ -76,7 +77,7 @@ ParseState ExtractChunkLength(std::string_view* data, size_t* out) {
   }
 
   bool success = absl::SimpleHexAtoi(chunk_len_str, &chunk_len);
-  if (!success) {
+  if (!success || chunk_len > kMaxChunkLen) {
     return ParseState::kInvalid;
   }
 
@@ -100,7 +101,7 @@ ParseState ExtractChunkLength(std::string_view* data, size_t* out) {
 ParseState ExtractChunkData(std::string_view* data, size_t chunk_len, std::string_view* out) {
   std::string_view chunk_data;
 
-  if (data->length() < chunk_len + kDelimiterLen) {
+  if (data->length() < kDelimiterLen || chunk_len > data->length() - kDelimiterLen) {
     return ParseState::kNeedsMoreData;
   }
 
@@ -156,11 +157,9 @@ ParseState CustomParseChunked(std::string_view* buf, size_t body_size_limit_byte
 
     // Only bother collecting chunks up to a certain size, since we will truncate anyways.
     // Don't break out of the parsing though, since we need to know where the body ends.
-    if (total_bytes + chunk_data.size() < body_size_limit_bytes) {
-      chunks.push_back(chunk_data);
-    } else if (total_bytes < body_size_limit_bytes) {
+    if (total_bytes < body_size_limit_bytes) {
       size_t bytes_available = body_size_limit_bytes - total_bytes;
-      chunks.push_back(chunk_data.substr(0, bytes_available));
+      chunks.push_back(chunk_data.substr(0, std::min(chunk_data.size(), bytes_available)));
     }
 
     total_bytes += chunk_data.size();

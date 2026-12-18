@@ -48,3 +48,11 @@ pl_cc_test(
         "//src/stirling/source_connectors/socket_tracer/protocols/http2/testing/proto:multi_fields_pl_cc_proto",
     ],
 )
+
+pl_cc_test(
+    name = "http2_streams_container_test",
+    srcs = ["http2_streams_container_test.cc"],
+    deps = [
+        ":cc_library",
+    ],
+)

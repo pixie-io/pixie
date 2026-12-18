@@ -23,7 +23,11 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
+#include <algorithm>
 #include <map>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include "src/common/base/base.h"
 #include "src/shared/types/typespb/wrapper/types_pb_wrapper.h"
@@ -192,21 +196,24 @@ Status DynamicTraceConnector::InitImpl() {
   return Status::OK();
 }
 
-namespace {
-
-// Parses the content of the input bytes based on the schema in the StructSpec,
-// and returns the content as JSON string.
 StatusOr<std::string> ParseStructBlobToJSON(const StructSpec& struct_spec, std::string_view bytes) {
   rapidjson::Document d;
   d.SetObject();
   for (const auto& entry : struct_spec.entries()) {
-    const void* ptr = bytes.data() + entry.offset();
+    if (entry.offset() < 0) {
+      return error::Internal("Negative struct entry offset: $0", entry.offset());
+    }
+    const size_t offset = static_cast<size_t>(entry.offset());
 
-#define CASE(type)                                        \
-  {                                                       \
-    type tmp = MemCpy<type>(ptr);                         \
-    rapidjson::Pointer(entry.path().c_str()).Set(d, tmp); \
-    break;                                                \
+#define CASE(type)                                                       \
+  {                                                                      \
+    if (offset > bytes.size() || bytes.size() - offset < sizeof(type)) { \
+      break;                                                             \
+    }                                                                    \
+    const void* ptr = bytes.data() + offset;                             \
+    type tmp = MemCpy<type>(ptr);                                        \
+    rapidjson::Pointer(entry.path().c_str()).Set(d, tmp);                \
+    break;                                                               \
   }
     switch (entry.type()) {
       case ScalarType::BOOL:
@@ -260,7 +267,7 @@ StatusOr<std::string> ParseStructBlobToJSON(const StructSpec& struct_spec, std::
       case ScalarType::VOID_POINTER:
         CASE(uint64_t);
       default:
-        LOG(DFATAL) << absl::Substitute("Unhandled type=$0", entry.type());
+        return error::Internal("Unhandled type=$0", static_cast<int>(entry.type()));
     }
   }
 #undef CASE
@@ -271,102 +278,76 @@ StatusOr<std::string> ParseStructBlobToJSON(const StructSpec& struct_spec, std::
   return std::string(sb.GetString());
 }
 
-// Reads a byte sequence representing a packed C/C++ struct, and extract the values of the fields.
-class StructDecoder {
- public:
-  explicit StructDecoder(std::string_view buf) : buf_(buf) {}
+StatusOr<std::string> StructDecoder::ExtractString() {
+  constexpr size_t kMaxStrLen = dynamic_tracing::kStructStringSize - sizeof(size_t) - 1;
+  PX_ASSIGN_OR_RETURN(size_t len, ExtractField<size_t>());
+  if (buf_.size() < kMaxStrLen) {
+    return error::ResourceUnavailable("Insufficient number of bytes.");
+  }
+  len = std::min(len, kMaxStrLen);
+  std::string s(buf_.substr(0, len));
+  buf_.remove_prefix(kMaxStrLen);
+  PX_ASSIGN_OR_RETURN(uint8_t truncated, ExtractField<uint8_t>());
 
-  template <typename NativeScalarType>
-  StatusOr<NativeScalarType> ExtractField() {
-    if (buf_.size() < sizeof(NativeScalarType)) {
-      return error::ResourceUnavailable("Insufficient number of bytes.");
-    }
-    auto val = MemCpy<NativeScalarType>(buf_);
-    buf_.remove_prefix(sizeof(NativeScalarType));
-    return val;
+  if (truncated) {
+    absl::StrAppend(&s, "<truncated>");
+  }
+  return s;
+}
+
+StatusOr<std::string> StructDecoder::ExtractByteArrayAsHex() {
+  constexpr size_t kMaxByteArrayLen = dynamic_tracing::kStructByteArraySize - sizeof(size_t) - 1;
+  PX_ASSIGN_OR_RETURN(size_t len, ExtractField<size_t>());
+  if (buf_.size() < kMaxByteArrayLen) {
+    return error::ResourceUnavailable("Insufficient number of bytes.");
+  }
+  len = std::min(len, kMaxByteArrayLen);
+  std::string_view bytes = buf_.substr(0, len);
+
+  buf_.remove_prefix(kMaxByteArrayLen);
+  PX_ASSIGN_OR_RETURN(uint8_t truncated, ExtractField<uint8_t>());
+
+  std::string s = BytesToString<bytes_format::HexCompact>(bytes);
+  if (truncated) {
+    absl::StrAppend(&s, "<truncated>");
+  }
+  return s;
+}
+
+StatusOr<std::string> StructDecoder::ExtractStructBlobAsJSON(
+    const RepeatedPtrField<StructSpec>& struct_specs) {
+  constexpr size_t kRemainingBytes =
+      dynamic_tracing::kStructBlobSize - sizeof(size_t) - sizeof(int8_t);
+  PX_ASSIGN_OR_RETURN(size_t len, ExtractField<size_t>());
+  PX_ASSIGN_OR_RETURN(int8_t idx, ExtractField<int8_t>());
+  if (buf_.size() < kRemainingBytes) {
+    return error::ResourceUnavailable("Insufficient number of bytes.");
+  }
+  len = std::min(len, kRemainingBytes);
+  std::string_view bytes = buf_.substr(0, len);
+  buf_.remove_prefix(kRemainingBytes);
+
+  if (idx < 0 || idx >= struct_specs.size()) {
+    // BPF sets decoder_idx < 0 when the concrete interface implementation type could not be
+    // resolved, and generated C currently stores decoder_idx as int8_t (so indices >= 128 wrap
+    // negative or out of range). Fall back to raw hex bytes rather than dropping the record.
+    return absl::Substitute(R"({"bytes": "$0"})", BytesToString<bytes_format::Hex>(bytes));
   }
 
-  StatusOr<std::string> ExtractString() {
-    // NOTE: This implementation must match "struct string" defined in code_gen.cc.
-    // A copy is provided here for reference:
-    //
-    // #define MAX_STR_LEN (kStructStringSize-sizeof(int64_t)-1)
-    // struct blob {
-    //   uint64_t len;
-    //   char buf[MAX_STR_LEN];
-    //   uint8_t truncated;
-    // };
-    //
-    // TODO(oazizi): Find a better way to keep these in sync.
-    PX_ASSIGN_OR_RETURN(size_t len, ExtractField<size_t>());
-    std::string s(buf_.substr(0, len));
-    buf_.remove_prefix(dynamic_tracing::kStructStringSize - sizeof(size_t) - 1);
-    PX_ASSIGN_OR_RETURN(uint8_t truncated, ExtractField<uint8_t>());
+  return ParseStructBlobToJSON(struct_specs.Get(idx), bytes);
+}
 
-    if (truncated) {
-      absl::StrAppend(&s, "<truncated>");
-    }
-    return s;
-  }
+namespace {
 
-  StatusOr<std::string> ExtractByteArrayAsHex() {
-    // NOTE: This implementation must match "struct byte_array" defined in code_gen.cc.
-    // A copy is provided here for reference:
-    //
-    // #define MAX_BYTE_ARRAY_LEN (kStructStringSize-sizeof(int64_t)-1)
-    // struct byte_array {
-    //   uint64_t len;
-    //   uint8_t buf[MAX_BYTE_ARRAY_LEN];
-    //   uint8_t truncated;
-    // };
-    //
-    // TODO(oazizi): Find a better way to keep these in sync.
-    PX_ASSIGN_OR_RETURN(size_t len, ExtractField<size_t>());
+using DecodedColumnValue = std::variant<types::Time64NSValue, types::UInt128Value, types::BoolValue,
+                                        types::Int64Value, types::Float64Value, types::StringValue>;
 
-    std::string_view bytes = buf_.substr(0, len);
-
-    buf_.remove_prefix(dynamic_tracing::kStructByteArraySize - sizeof(size_t) - 1);
-    PX_ASSIGN_OR_RETURN(uint8_t truncated, ExtractField<uint8_t>());
-
-    std::string s = BytesToString<bytes_format::HexCompact>(bytes);
-    if (truncated) {
-      absl::StrAppend(&s, "<truncated>");
-    }
-    return s;
-  }
-
-  StatusOr<std::string> ExtractStructBlobAsJSON(const RepeatedPtrField<StructSpec>& struct_specs) {
-    PX_ASSIGN_OR_RETURN(size_t len, ExtractField<size_t>());
-    PX_ASSIGN_OR_RETURN(int8_t idx, ExtractField<int8_t>());
-
-    std::string_view bytes = buf_.substr(0, len);
-    buf_.remove_prefix(dynamic_tracing::kStructBlobSize - sizeof(size_t) - sizeof(int8_t));
-
-    if (idx < 0) {
-      // BPF could not figure out the correct index to the implementation type of an interface.
-      // This can happen if the implementation type was not support yet. Examples include pointer
-      // types, and base/native types.
-      //
-      // TODO(yzhao): Change to output the literal interface struct in this case. Such that we could
-      // remove this special case.
-      return absl::Substitute(R"({"bytes": "$0"})", BytesToString<bytes_format::Hex>(bytes));
-    }
-
-    // This tells which StructSpec actually describes the data.
-    ECHECK_LT(idx, struct_specs.size());
-    return ParseStructBlobToJSON(struct_specs.Get(idx), bytes);
-  }
-
- private:
-  std::string_view buf_;
-};
-
-Status FillColumn(StructDecoder* struct_decoder, DataTable::DynamicRecordBuilder* r, size_t col_idx,
+Status FillColumn(StructDecoder* struct_decoder, std::vector<DecodedColumnValue>* cols,
                   ScalarType type, const RepeatedPtrField<StructSpec>& col_decoder) {
 #define WRITE_COLUMN(field_type, column_type)                                        \
   {                                                                                  \
     PX_ASSIGN_OR_RETURN(field_type val, struct_decoder->ExtractField<field_type>()); \
-    r->Append(col_idx, column_type(val));                                            \
+    cols->emplace_back(column_type(val));                                            \
     break;                                                                           \
   }
 
@@ -427,17 +408,17 @@ Status FillColumn(StructDecoder* struct_decoder, DataTable::DynamicRecordBuilder
       WRITE_COLUMN(uint64_t, types::Int64Value);
     case ScalarType::STRING: {
       PX_ASSIGN_OR_RETURN(std::string val, struct_decoder->ExtractString());
-      r->Append(col_idx, types::StringValue(val));
+      cols->emplace_back(types::StringValue(std::move(val)));
       break;
     }
     case ScalarType::BYTE_ARRAY: {
       PX_ASSIGN_OR_RETURN(std::string val, struct_decoder->ExtractByteArrayAsHex());
-      r->Append(col_idx, types::StringValue(val));
+      cols->emplace_back(types::StringValue(std::move(val)));
       break;
     }
     case ScalarType::STRUCT_BLOB: {
       PX_ASSIGN_OR_RETURN(std::string val, struct_decoder->ExtractStructBlobAsJSON(col_decoder));
-      r->Append(col_idx, types::StringValue(val));
+      cols->emplace_back(types::StringValue(std::move(val)));
       break;
     }
     case ScalarType::UNKNOWN:
@@ -457,30 +438,35 @@ Status FillColumn(StructDecoder* struct_decoder, DataTable::DynamicRecordBuilder
 Status DynamicTraceConnector::AppendRecord(const Struct& st, uint32_t asid, std::string_view buf,
                                            DataTable* data_table) {
   StructDecoder struct_decoder(buf);
-  DataTable::DynamicRecordBuilder r(data_table);
+  std::vector<DecodedColumnValue> cols;
+  cols.reserve(st.fields_size());
 
-  int col_idx = 0;
   for (int i = 0; i < st.fields_size(); ++i) {
     auto& field = st.fields(i);
 
     if (field.name() == "time_") {
       PX_ASSIGN_OR_RETURN(uint64_t ktime_ns, struct_decoder.ExtractField<uint64_t>());
       int64_t time = ConvertToRealTime(ktime_ns);
-      r.Append(col_idx++, types::Time64NSValue(time));
+      cols.emplace_back(types::Time64NSValue(time));
     } else if ((field.name() == "tgid_") && (i + 1 < st.fields_size()) &&
                (st.fields(i + 1).name() == "tgid_start_time_")) {
       // If we see "tgid_" and "tgid_start_time_" back-to-back, then we automatically create UPID.
       PX_ASSIGN_OR_RETURN(uint32_t tgid, struct_decoder.ExtractField<uint32_t>());
       PX_ASSIGN_OR_RETURN(uint64_t tgid_start_time, struct_decoder.ExtractField<uint64_t>());
       md::UPID upid(asid, tgid, tgid_start_time);
-      r.Append(col_idx++, types::UInt128Value(upid.value()));
+      cols.emplace_back(types::UInt128Value(upid.value()));
 
       // Consume the extra tgid_start_time_ column.
       ++i;
     } else {
-      PX_RETURN_IF_ERROR(
-          FillColumn(&struct_decoder, &r, col_idx++, field.type(), field.blob_decoders()));
+      PX_RETURN_IF_ERROR(FillColumn(&struct_decoder, &cols, field.type(), field.blob_decoders()));
     }
+  }
+
+  DataTable::DynamicRecordBuilder r(data_table);
+  for (size_t col_idx = 0; col_idx < cols.size(); ++col_idx) {
+    std::visit([&r, col_idx](auto&& val) { r.Append(col_idx, std::move(val)); },
+               std::move(cols[col_idx]));
   }
 
   return Status::OK();
@@ -500,8 +486,10 @@ void DynamicTraceConnector::TransferDataImpl(ConnectorContext* ctx) {
   for (const auto& item : data_items_) {
     // TODO(yzhao): Right now only support scalar types. We should replace type with ScalarType
     // in Struct::Field.
-    ECHECK_OK(AppendRecord(bcc_program_.perf_buffer_specs.front().output, ctx->GetASID(), item,
-                           data_table));
+    Status s = AppendRecord(bcc_program_.perf_buffer_specs.front().output, ctx->GetASID(), item,
+                            data_table);
+    LOG_IF(WARNING, !s.ok()) << absl::Substitute("Failed to append dynamic trace record: $0",
+                                                 s.ToString());
   }
 
   data_items_.clear();

@@ -18,6 +18,8 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/tls/parse.h"
 
+#include <string>
+
 #include "src/common/testing/testing.h"
 
 namespace px {
@@ -347,6 +349,47 @@ TEST_F(TLSParserTest, ServerHelloExtsWithZeroLenExtension) {
 
   ASSERT_EQ(frame.handshake_type, tls::HandshakeType::kServerHello);
   ASSERT_EQ(state, ParseState::kSuccess);
+}
+
+TEST_F(TLSParserTest, ExtensionsLengthWraparoundReturnsInvalid) {
+  // Copy kValidClientHello and set extensions_length (bytes 118..119) to 5 while first extension
+  // has extension_length = 31 (4 + 31 > 5).
+  std::string buf(reinterpret_cast<const char*>(kValidClientHello), sizeof(kValidClientHello));
+  buf[118] = 0x00;
+  buf[119] = 0x05;
+  std::string_view frame_view(buf);
+  tls::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+}
+
+TEST_F(TLSParserTest, SNIServerNameListLengthWraparoundReturnsInvalid) {
+  // In kValidClientHello: SNI extension_type=0x0000 at [120..121], extension_length=0x001f at
+  // [122..123], server_name_list_length=0x001d at [124..125], server_name_type=0x00 at [126],
+  // server_name_length=0x001a at [127..128]. Set server_name_list_length=2 so 3 + 26 > 2.
+  std::string buf(reinterpret_cast<const char*>(kValidClientHello), sizeof(kValidClientHello));
+  buf[124] = 0x00;
+  buf[125] = 0x02;
+  std::string_view frame_view(buf);
+  tls::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+}
+
+TEST_F(TLSParserTest, SNITruncatedListLengthReturnsInvalid) {
+  // Set SNI extension_length=1 so ExtractSNIExtension returns StatusOr<ParseState>(kInvalid).
+  std::string buf(reinterpret_cast<const char*>(kValidClientHello), sizeof(kValidClientHello));
+  buf[122] = 0x00;
+  buf[123] = 0x01;
+  std::string_view frame_view(buf);
+  tls::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+}
+
+TEST_F(TLSParserTest, SNINonZeroNameTypeReturnsInvalid) {
+  std::string buf(reinterpret_cast<const char*>(kValidClientHello), sizeof(kValidClientHello));
+  buf[126] = 0x01;
+  std::string_view frame_view(buf);
+  tls::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
 }
 
 }  // namespace protocols
