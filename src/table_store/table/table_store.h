@@ -24,7 +24,9 @@
 #include <utility>
 #include <vector>
 
+#include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
+#include <absl/synchronization/mutex.h>
 
 #include "src/common/base/base.h"
 #include "src/shared/types/column_wrapper.h"
@@ -155,9 +157,18 @@ class TableStore {
   Status SchemaAsProto(schemapb::Schema* schema) const;
 
   /**
+   * Returns true if table_id has been registered in the table store.
+   */
+  bool HasTable(uint64_t table_id) const {
+    absl::ReaderMutexLock lock(&mu_);
+    return id_to_table_info_map_.contains(table_id);
+  }
+
+  /**
    * GetTableName returns the table name if the ID is found, else empty string.
    */
   std::string GetTableName(uint64_t id) const {
+    absl::ReaderMutexLock lock(&mu_);
     const auto& it = id_to_table_info_map_.find(id);
     if (it != id_to_table_info_map_.end()) {
       return it->second.table_name;
@@ -168,35 +179,41 @@ class TableStore {
   Status RunCompaction(arrow::MemoryPool* mem_pool);
 
  private:
-  void RegisterTableName(const std::string& table_name, const types::TabletID& tablet_id,
-                         const schema::Relation& table_relation,
-                         std::shared_ptr<table_store::Table> table);
+  void RegisterTableNameLocked(const std::string& table_name, const types::TabletID& tablet_id,
+                               const schema::Relation& table_relation,
+                               std::shared_ptr<table_store::Table> table)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  void RegisterTableID(uint64_t table_id, TableInfo table_info, const types::TabletID& tablet_id,
-                       std::shared_ptr<table_store::Table> table);
+  void RegisterTableIDLocked(uint64_t table_id, TableInfo table_info,
+                             const types::TabletID& tablet_id,
+                             std::shared_ptr<table_store::Table> table)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   /**
    * Create a new tablet inside of the table with table_id
    *
    * @param table_id: table_id within which to create a tablet.
    * @param tablet_id: the tablet to create for the tablet.
-   * @return StatusOr<Table*>: the table object or an error if the table is nonexistant.
+   * @return StatusOr<std::shared_ptr<Table>>: the table object or an error if nonexistent.
    */
-  StatusOr<Table*> CreateNewTablet(uint64_t table_id, const types::TabletID& tablet_id);
+  StatusOr<std::shared_ptr<Table>> CreateNewTabletLocked(uint64_t table_id,
+                                                         const types::TabletID& tablet_id)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // The default value for tablets, when tablet is not specified.
   inline static types::TabletID kDefaultTablet = "";
+  mutable absl::Mutex mu_;
   // Map a name to a table.
-  absl::flat_hash_map<NameTablet, std::shared_ptr<Table>> name_to_table_map_;
+  absl::flat_hash_map<NameTablet, std::shared_ptr<Table>> name_to_table_map_ ABSL_GUARDED_BY(mu_);
   // Map an id to a table.
-  absl::flat_hash_map<TableIDTablet, std::shared_ptr<Table>> id_to_table_map_;
+  absl::flat_hash_map<TableIDTablet, std::shared_ptr<Table>> id_to_table_map_ ABSL_GUARDED_BY(mu_);
   // Mapping from name to relation for adding new tablets.
   // TODO(oazizi): value should likely be shared_ptr<schema::Relation> because the
   //               same information is in id_to_table_info_map_ TableInfo.
   //               Can avoid this copy.
-  absl::flat_hash_map<std::string, schema::Relation> name_to_relation_map_;
+  absl::flat_hash_map<std::string, schema::Relation> name_to_relation_map_ ABSL_GUARDED_BY(mu_);
   // Mapping from id to name and relation pair for adding new tablets.
-  absl::flat_hash_map<uint64_t, TableInfo> id_to_table_info_map_;
+  absl::flat_hash_map<uint64_t, TableInfo> id_to_table_info_map_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace table_store

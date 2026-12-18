@@ -51,8 +51,15 @@ void SourceConnector::TransferData(ConnectorContext* ctx) {
   TransferDataImpl(ctx);
 }
 
-void SourceConnector::PushData(DataPushCallback agent_callback) {
+void SourceConnector::PushData(DataPushCallback agent_callback,
+                               TableReadyCallback table_ready_callback) {
   for (auto* data_table : data_tables_) {
+    if (table_ready_callback != nullptr && !table_ready_callback(data_table->id())) {
+      if (data_table->OccupancyPct() >= 1.0) {
+        data_table->ConsumeRecords();
+      }
+      continue;
+    }
     auto record_batches = data_table->ConsumeRecords();
     for (auto& record_batch : record_batches) {
       if (record_batch.records.empty()) {

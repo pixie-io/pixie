@@ -74,6 +74,8 @@ Status PEMManager::PostRegisterHookImpl() {
   stirling_->RegisterDataPushCallback(std::bind(&table_store::TableStore::AppendData, table_store(),
                                                 std::placeholders::_1, std::placeholders::_2,
                                                 std::placeholders::_3));
+  stirling_->RegisterTableReadyCallback(
+      [ts = table_store()](uint64_t table_id) { return ts->HasTable(table_id); });
 
   // Enable use of USR1/USR2 for controlling Stirling debug.
   stirling_->RegisterUserDebugSignalHandlers();

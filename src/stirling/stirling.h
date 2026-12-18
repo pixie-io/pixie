@@ -147,6 +147,8 @@ class Stirling : public NotCopyable {
    */
   virtual void RegisterDataPushCallback(DataPushCallback f) = 0;
 
+  virtual void RegisterTableReadyCallback(TableReadyCallback /*f*/) {}
+
   /**
    * Register a callback from the agent to fetch the latest metadata state.
    * This state is returned is constant and valid for the duration of the shared_ptr
