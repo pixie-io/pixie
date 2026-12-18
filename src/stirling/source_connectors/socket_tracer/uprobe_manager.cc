@@ -34,6 +34,7 @@
 #include "src/common/base/utils.h"
 #include "src/common/exec/subprocess.h"
 #include "src/common/fs/fs_wrapper.h"
+#include "src/common/perf/tcmalloc.h"
 #include "src/common/system/proc_pid_path.h"
 #include "src/stirling/bpf_tools/macros.h"
 #include "src/stirling/obj_tools/dwarf_reader.h"
@@ -1032,8 +1033,9 @@ void UProbeManager::DeployUProbes(const absl::flat_hash_set<md::UPID>& pids) {
 
   uprobe_count += DeployGoUProbes(proc_tracker_.new_upids());
 
-  if (uprobe_count != 0) {
+  if (uprobe_count > 0) {
     LOG(INFO) << absl::Substitute("Number of uprobes deployed = $0", uprobe_count);
+    px::ReleaseFreeMemory();
   }
 }
 

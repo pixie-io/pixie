@@ -25,7 +25,7 @@
 namespace px {
 
 // Call out to tcmalloc to request that previously freed memory is released to the OS.
-void ReleaseFreeMemory() {
+inline void ReleaseFreeMemory() {
 #ifdef TCMALLOC
   MallocExtension::instance()->ReleaseFreeMemory();
 #endif

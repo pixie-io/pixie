@@ -122,6 +122,9 @@ TEST(BCCWrapperTest, DetachUProbe) {
     ASSERT_OK(bcc_wrapper.DetachUProbe(spec));
     EXPECT_EQ(0, bcc_wrapper.num_attached_probes());
   }
+
+  bcc_wrapper.Close();
+  EXPECT_EQ(0U, bcc_wrapper.num_attached_probes());
 }
 
 TEST(BCCWrapperTest, GetTGIDStartTime) {
@@ -258,6 +261,66 @@ int on_sched_process_exit(struct tracepoint__sched__sched_process_exit* args) {
 
   ASSERT_OK(bcc_wrapper.InitBPFProgram(program));
   ASSERT_OK(bcc_wrapper.AttachTracepoint(probe_spec));
+}
+
+TEST(BCCWrapperTest, DynamicUProbeAndWrappedMapReadWrite) {
+  BCCWrapperImpl bcc_wrapper;
+  std::string_view kProgram = R"BCC(
+    BPF_HASH(probe_counts, uint32_t, uint64_t, 16);
+    BPF_PERF_OUTPUT(test_events);
+
+    int count_uprobe(struct pt_regs* ctx) {
+      uint32_t key = 0;
+      uint64_t* cur = probe_counts.lookup(&key);
+      uint64_t next = (cur != NULL) ? (*cur + 1) : 1;
+      probe_counts.update(&key, &next);
+      return 0;
+    }
+  )BCC";
+
+  ASSERT_OK(bcc_wrapper.InitBPFProgram(kProgram));
+
+  int dummy_cookie = 0;
+  PerfBufferSpec pb_spec{
+      .name = "test_events",
+      .probe_output_fn = [](void*, void*, int) {},
+      .probe_loss_fn = [](void*, uint64_t) {},
+      .cb_cookie = &dummy_cookie,
+      .size_bytes = 4096,
+  };
+  ASSERT_OK(bcc_wrapper.OpenPerfBuffer(pb_spec));
+  EXPECT_EQ(1U, bcc_wrapper.num_open_perf_buffers());
+  ASSERT_OK(bcc_wrapper.ClosePerfBuffer(pb_spec));
+  EXPECT_EQ(0U, bcc_wrapper.num_open_perf_buffers());
+
+  auto probe_counts = WrappedBCCMap<uint32_t, uint64_t>::Create(&bcc_wrapper, "probe_counts");
+  ASSERT_OK(probe_counts->SetValue(0, 41));
+  ASSERT_OK_AND_ASSIGN(uint64_t initial_val, probe_counts->GetValue(0));
+  EXPECT_EQ(initial_val, 41U);
+
+  ASSERT_OK_AND_ASSIGN(std::filesystem::path self_path, fs::ReadSymlink("/proc/self/exe"));
+  ASSERT_OK_AND_ASSIGN(auto elf_reader, obj_tools::ElfReader::Create(self_path.string()));
+  ASSERT_OK_AND_ASSIGN(auto converter,
+                       obj_tools::ElfAddressConverter::Create(elf_reader.get(), getpid()));
+  uint64_t symbol_addr =
+      converter->VirtualAddrToBinaryAddr(reinterpret_cast<uint64_t>(&BCCWrapperTestProbeTrigger));
+
+  UProbeSpec uprobe{.binary_path = self_path,
+                    .symbol = {},
+                    .address = symbol_addr,
+                    .attach_type = BPFProbeAttachType::kEntry,
+                    .probe_fn = "count_uprobe"};
+  ASSERT_OK(bcc_wrapper.AttachUProbe(uprobe));
+
+  BCCWrapperTestProbeTrigger();
+
+  ASSERT_OK_AND_ASSIGN(uint64_t updated_val, probe_counts->GetValue(0));
+  EXPECT_EQ(updated_val, 42U);
+  EXPECT_THAT(probe_counts->GetTableOffline(), ::testing::ElementsAre(::testing::Pair(0U, 42U)));
+
+  bcc_wrapper.Close();
+  EXPECT_EQ(0U, bcc_wrapper.num_attached_probes());
+  EXPECT_EQ(0U, bcc_wrapper.num_open_perf_buffers());
 }
 
 }  // namespace bpf_tools

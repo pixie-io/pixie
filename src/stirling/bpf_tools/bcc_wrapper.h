@@ -350,7 +350,7 @@ class BCCWrapperImpl : public BCCWrapper {
   //   DEBUG_BPF_REGISTER_STATE = 0x10,
   //   DEBUG_BTF = 0x20,
  protected:
-  ebpf::BPF bpf_;
+  ebpf::BPF bpf_{0, nullptr, /*rw_engine_enabled=*/false};
 };
 
 class RecordingBCCWrapperImpl : public BCCWrapperImpl {
