@@ -36,6 +36,8 @@ namespace stirling {
 using DataPushCallback = std::function<Status(uint32_t, types::TabletID,
                                               std::unique_ptr<types::ColumnWrapperRecordBatch>)>;
 
+using TableReadyCallback = std::function<bool(uint64_t)>;
+
 using AgentMetadataType = std::shared_ptr<const px::md::AgentMetadataState>;
 
 /**

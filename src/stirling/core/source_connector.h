@@ -75,7 +75,7 @@ class SourceConnector : public NotCopyable {
   /**
    * Pushes data in data tables into table store.
    */
-  void PushData(DataPushCallback agent_callback);
+  void PushData(DataPushCallback agent_callback, TableReadyCallback table_ready_callback = nullptr);
 
   /**
    * Stops the source connector and releases any acquired resources.

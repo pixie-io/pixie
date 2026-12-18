@@ -26,6 +26,7 @@ namespace px {
 namespace table_store {
 
 std::unique_ptr<std::unordered_map<std::string, schema::Relation>> TableStore::GetRelationMap() {
+  absl::ReaderMutexLock lock(&mu_);
   auto map = std::make_unique<RelationMap>();
   map->reserve(name_to_relation_map_.size());
   for (auto& [table_name, relation] : name_to_relation_map_) {
@@ -34,7 +35,8 @@ std::unique_ptr<std::unordered_map<std::string, schema::Relation>> TableStore::G
   return map;
 }
 
-StatusOr<Table*> TableStore::CreateNewTablet(uint64_t table_id, const types::TabletID& tablet_id) {
+StatusOr<std::shared_ptr<Table>> TableStore::CreateNewTabletLocked(
+    uint64_t table_id, const types::TabletID& tablet_id) {
   auto id_to_table_info_map_iter = id_to_table_info_map_.find(table_id);
   if (id_to_table_info_map_iter == id_to_table_info_map_.end()) {
     return error::InvalidArgument("Table_id $0 doesn't exist.", table_id);
@@ -52,21 +54,35 @@ StatusOr<Table*> TableStore::CreateNewTablet(uint64_t table_id, const types::Tab
   DCHECK(relation == name_to_relation_map_.find(table_name)->second);
   NameTablet name_key = {table_name, tablet_id};
   name_to_table_map_[name_key] = new_tablet;
-  return new_tablet.get();
+  return new_tablet;
 }
 
 Status TableStore::AppendData(uint64_t table_id, types::TabletID tablet_id,
                               std::unique_ptr<px::types::ColumnWrapperRecordBatch> record_batch) {
-  Table* table = GetTable(table_id, tablet_id);
+  std::shared_ptr<Table> table;
+  {
+    absl::ReaderMutexLock lock(&mu_);
+    auto it = id_to_table_map_.find(TableIDTablet{table_id, tablet_id});
+    if (it != id_to_table_map_.end()) {
+      table = it->second;
+    }
+  }
   // We create new tablets only if the table at `table_id` exists, otherwise errors out.
   if (table == nullptr) {
-    PX_ASSIGN_OR_RETURN(table, CreateNewTablet(table_id, tablet_id));
+    absl::WriterMutexLock lock(&mu_);
+    auto it = id_to_table_map_.find(TableIDTablet{table_id, tablet_id});
+    if (it != id_to_table_map_.end()) {
+      table = it->second;
+    } else {
+      PX_ASSIGN_OR_RETURN(table, CreateNewTabletLocked(table_id, tablet_id));
+    }
   }
   return table->TransferRecordBatch(std::move(record_batch));
 }
 
 table_store::Table* TableStore::GetTable(const std::string& table_name,
                                          const types::TabletID& tablet_id) const {
+  absl::ReaderMutexLock lock(&mu_);
   auto name_to_table_iter = name_to_table_map_.find(NameTablet{table_name, tablet_id});
   if (name_to_table_iter == name_to_table_map_.end()) {
     return nullptr;
@@ -76,6 +92,7 @@ table_store::Table* TableStore::GetTable(const std::string& table_name,
 
 table_store::Table* TableStore::GetTable(uint64_t table_id,
                                          const types::TabletID& tablet_id) const {
+  absl::ReaderMutexLock lock(&mu_);
   auto id_to_table_iter = id_to_table_map_.find(TableIDTablet{table_id, tablet_id});
   if (id_to_table_iter == id_to_table_map_.end()) {
     return nullptr;
@@ -83,9 +100,10 @@ table_store::Table* TableStore::GetTable(uint64_t table_id,
   return id_to_table_iter->second.get();
 }
 
-void TableStore::RegisterTableName(const std::string& table_name, const types::TabletID& tablet_id,
-                                   const schema::Relation& table_relation,
-                                   std::shared_ptr<table_store::Table> table) {
+void TableStore::RegisterTableNameLocked(const std::string& table_name,
+                                         const types::TabletID& tablet_id,
+                                         const schema::Relation& table_relation,
+                                         std::shared_ptr<table_store::Table> table) {
   auto name_to_relation_map_iter = name_to_relation_map_.find(table_name);
   if (name_to_relation_map_iter == name_to_relation_map_.end()) {
     name_to_relation_map_[table_name] = table_relation;
@@ -97,9 +115,9 @@ void TableStore::RegisterTableName(const std::string& table_name, const types::T
   name_to_table_map_[key] = table;
 }
 
-void TableStore::RegisterTableID(uint64_t table_id, TableInfo table_info,
-                                 const types::TabletID& tablet_id,
-                                 std::shared_ptr<table_store::Table> table) {
+void TableStore::RegisterTableIDLocked(uint64_t table_id, TableInfo table_info,
+                                       const types::TabletID& tablet_id,
+                                       std::shared_ptr<table_store::Table> table) {
   // Lookup whether the table already exists in the relation map, add if it does not.
   auto id_to_table_info_map_iter = id_to_table_info_map_.find(table_id);
   if (id_to_table_info_map_iter == id_to_table_info_map_.end()) {
@@ -115,17 +133,20 @@ void TableStore::RegisterTableID(uint64_t table_id, TableInfo table_info,
 void TableStore::AddTable(std::shared_ptr<table_store::Table> table, const std::string& table_name,
                           std::optional<uint64_t> table_id, const types::TabletID& tablet_id) {
   const auto& table_relation = table->GetRelation();
+  absl::WriterMutexLock lock(&mu_);
 
   // Register the table by name.
-  RegisterTableName(table_name, tablet_id, table_relation, table);
+  RegisterTableNameLocked(table_name, tablet_id, table_relation, table);
 
   // Register the table by ID, if one is present.
   if (table_id.has_value()) {
-    RegisterTableID(table_id.value(), TableInfo{table_name, table_relation}, tablet_id, table);
+    RegisterTableIDLocked(table_id.value(), TableInfo{table_name, table_relation}, tablet_id,
+                          table);
   }
 }
 
 Status TableStore::AddTableAlias(uint64_t table_id, const std::string& table_name) {
+  absl::WriterMutexLock lock(&mu_);
   auto table_iter = name_to_table_map_.find({table_name, ""});
   if (table_iter == name_to_table_map_.end()) {
     return error::Internal(
@@ -142,15 +163,17 @@ Status TableStore::AddTableAlias(uint64_t table_id, const std::string& table_nam
   }
   const schema::Relation& relation = relation_iter->second;
 
-  RegisterTableID(table_id, TableInfo{table_name, relation}, "", std::move(table_ptr));
+  RegisterTableIDLocked(table_id, TableInfo{table_name, relation}, "", std::move(table_ptr));
   return Status::OK();
 }
 
 Status TableStore::SchemaAsProto(schemapb::Schema* schema) const {
+  absl::ReaderMutexLock lock(&mu_);
   return schema::Schema::ToProto(schema, name_to_relation_map_);
 }
 
 std::vector<uint64_t> TableStore::GetTableIDs() const {
+  absl::ReaderMutexLock lock(&mu_);
   std::vector<uint64_t> ids;
   for (const auto& it : id_to_table_map_) {
     ids.emplace_back(it.first.table_id_);
@@ -159,8 +182,16 @@ std::vector<uint64_t> TableStore::GetTableIDs() const {
 }
 
 Status TableStore::RunCompaction(arrow::MemoryPool* mem_pool) {
-  for (const auto& it : name_to_table_map_) {
-    PX_RETURN_IF_ERROR(it.second->CompactHotToCold(mem_pool));
+  std::vector<std::shared_ptr<Table>> tables;
+  {
+    absl::ReaderMutexLock lock(&mu_);
+    tables.reserve(name_to_table_map_.size());
+    for (const auto& it : name_to_table_map_) {
+      tables.push_back(it.second);
+    }
+  }
+  for (const auto& table : tables) {
+    PX_RETURN_IF_ERROR(table->CompactHotToCold(mem_pool));
   }
   return Status::OK();
 }

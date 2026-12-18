@@ -20,6 +20,8 @@
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/util/message_differencer.h>
 #include <gtest/gtest.h>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "src/common/testing/testing.h"
@@ -287,6 +289,37 @@ TEST_F(TableStoreTabletsDeathTest, tablet_test) {
   table_store.AddTable(tablet1_1, "a", table_id, tablet1_id);
   table_store.AddTable(tablet1_2, "a", table_id, tablet2_id);
   EXPECT_DEBUG_DEATH(table_store.AddTable(tablet2_1, "a", table_id, tablet3_id), "");
+}
+
+TEST_F(TableStoreTest, ConcurrentAddTableAndAppendData) {
+  TableStore table_store;
+  table_store.AddTable(table1, "static_table", 1);
+  EXPECT_TRUE(table_store.HasTable(1));
+  EXPECT_FALSE(table_store.HasTable(24));
+
+  std::thread writer([&]() {
+    for (uint64_t id = 10; id < 60; ++id) {
+      auto dyn_table = Table::Create(absl::StrCat("dyn_", id), rel1);
+      table_store.AddTable(dyn_table, absl::StrCat("dyn_", id), id);
+    }
+  });
+
+  std::thread appender([&]() {
+    for (int iter = 0; iter < 100; ++iter) {
+      EXPECT_OK(table_store.AppendData(1, "", MakeRel1ColumnWrapperBatch()));
+      for (uint64_t id = 10; id < 60; ++id) {
+        if (table_store.HasTable(id)) {
+          EXPECT_OK(table_store.AppendData(id, "", MakeRel1ColumnWrapperBatch()));
+        }
+      }
+      auto rel_map = table_store.GetRelationMap();
+      EXPECT_GE(rel_map->size(), 1U);
+    }
+  });
+
+  writer.join();
+  appender.join();
+  EXPECT_TRUE(table_store.HasTable(24));
 }
 
 }  // namespace table_store
