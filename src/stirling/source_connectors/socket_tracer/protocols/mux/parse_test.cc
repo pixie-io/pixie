@@ -18,8 +18,11 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/mux/parse.h"
 
+#include <deque>
 #include <string>
 #include <utility>
+
+#include <absl/strings/str_cat.h>
 
 #include "src/common/testing/testing.h"
 
@@ -214,6 +217,88 @@ TEST_F(MuxParserTest, ParseFrameTdispatch) {
               UnorderedElementsAre(Pair("com.twitter.finagle.tracing.TraceContext", trace_ctx),
                                    Pair("com.twitter.finagle.Deadline", deadline),
                                    Pair("com.twitter.finagle.Retries", retries)));
+}
+
+TEST_F(MuxParserTest, ParseFrameSubHeaderOrNegativeLengthIsInvalid) {
+  for (std::string_view raw : {CreateStringView<char>("\x00\x00\x00\x00\xbf\x00\x00\x01"),
+                               CreateStringView<char>("\x00\x00\x00\x03\xbf\x00\x00\x01"),
+                               CreateStringView<char>("\xff\xff\xff\xff\xbf\x00\x00\x01")}) {
+    std::string heap_buf(raw);
+    std::string_view frame_view(heap_buf);
+    mux::Frame frame;
+    EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+  }
+}
+
+TEST_F(MuxParserTest, ParseFrameBufferShorterThanLengthPlusHeaderNeedsMoreData) {
+  // frame.length = 8 (total wire size = 12 bytes), but buffer only has 8 bytes.
+  std::string heap_buf(CreateStringView<char>("\x00\x00\x00\x08\xbf\x00\x00\x01"));
+  std::string_view frame_view(heap_buf);
+  mux::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kNeedsMoreData);
+  EXPECT_EQ(frame_view.size(), 8U);
+}
+
+TEST_F(MuxParserTest, ParseFrameNegativeContextCountIsInvalid) {
+  std::string heap_buf(CreateStringView<char>("\x00\x00\x00\x06\x02\x00\x00\x01\xff\xff"));
+  std::string_view frame_view(heap_buf);
+  mux::Frame frame;
+  EXPECT_EQ(ParseFrame(message_type_t::kRequest, &frame_view, &frame), ParseState::kInvalid);
+}
+
+TEST_F(MuxParserTest, ParseEmptyBodyControlFramesFollowedByDispatch) {
+  // Tdrain (type=64=0x40), Rdrain (type=-64=0xc0), and Rdiscarded (type=-66=0xbe) each have a
+  // 4-byte header body (type + 3-byte tag) and 0 payload bytes, followed by an Rdispatch frame.
+  const std::string tdrain(CreateStringView<char>("\x00\x00\x00\x04\x40\x00\x00\x03"));
+  const std::string rdrain(CreateStringView<char>("\x00\x00\x00\x04\xc0\x00\x00\x03"));
+  const std::string rdiscarded(CreateStringView<char>("\x00\x00\x00\x04\xbe\x00\x00\x04"));
+  const std::string rdispatch(
+      CreateStringView<char>(CharArrayStringView<uint8_t>(muxRdispatchFrame)));
+
+  std::string combined = absl::StrCat(tdrain, rdrain, rdiscarded, rdispatch);
+  std::string_view view(combined);
+
+  mux::Frame f1;
+  ASSERT_EQ(ParseFrame(message_type_t::kRequest, &view, &f1), ParseState::kSuccess);
+  EXPECT_EQ(f1.type, static_cast<int8_t>(mux::Type::kTdrain));
+  EXPECT_EQ(f1.tag, 3U);
+
+  mux::Frame f2;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &view, &f2), ParseState::kSuccess);
+  EXPECT_EQ(f2.type, static_cast<int8_t>(mux::Type::kRdrain));
+  EXPECT_EQ(f2.tag, 3U);
+
+  mux::Frame f3;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &view, &f3), ParseState::kSuccess);
+  EXPECT_EQ(f3.type, static_cast<int8_t>(mux::Type::kRdiscarded));
+  EXPECT_EQ(f3.tag, 4U);
+
+  mux::Frame f4;
+  ASSERT_EQ(ParseFrame(message_type_t::kResponse, &view, &f4), ParseState::kSuccess);
+  EXPECT_EQ(f4.type, static_cast<int8_t>(mux::Type::kRdispatch));
+  EXPECT_EQ(f4.tag, 2U);
+  EXPECT_TRUE(view.empty());
+}
+
+TEST_F(MuxParserTest, FindFrameBoundaryResyncsAfterCorruptFrame) {
+  // Corrupt frame (negative context count) followed by valid Tdrain and Rdispatch frames.
+  const std::string corrupt(CreateStringView<char>("\x00\x00\x00\x06\x02\x00\x00\x01\xff\xff"));
+  const std::string tdrain(CreateStringView<char>("\x00\x00\x00\x04\x40\x00\x00\x05"));
+  const std::string rdispatch(
+      CreateStringView<char>(CharArrayStringView<uint8_t>(muxRdispatchFrame)));
+
+  std::string stream = absl::StrCat(corrupt, tdrain, rdispatch);
+  EXPECT_EQ(FindFrameBoundary<mux::Frame>(message_type_t::kRequest, stream, 1), corrupt.size());
+
+  absl::flat_hash_map<mux::stream_id_t, std::deque<mux::Frame>> parsed_frames;
+  ParseResult<mux::stream_id_t> res =
+      ParseFramesLoop(message_type_t::kRequest, std::string_view(stream), &parsed_frames);
+  EXPECT_EQ(res.state, ParseState::kSuccess);
+  ASSERT_EQ(parsed_frames[0].size(), 2U);
+  EXPECT_EQ(parsed_frames[0][0].type, static_cast<int8_t>(mux::Type::kTdrain));
+  EXPECT_EQ(parsed_frames[0][0].tag, 5U);
+  EXPECT_EQ(parsed_frames[0][1].type, static_cast<int8_t>(mux::Type::kRdispatch));
+  EXPECT_EQ(parsed_frames[0][1].tag, 2U);
 }
 
 namespace mux {}  // namespace mux

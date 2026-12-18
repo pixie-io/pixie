@@ -381,6 +381,94 @@ TEST(PGSQLParseTest, ParseCmdCmplGenerated) {
   EXPECT_EQ(cmd_cmpl.cmd_tag, "UPDATE 10");
 }
 
+TEST(PGSQLParseTest, StartupMessageInvalidLengthAndBoundedSlice) {
+  {
+    std::string short_len("\x00\x00\x00\x04\x00\x03\x00\x00", 8);
+    std::string_view data(short_len);
+    StartupMessage msg = {};
+    EXPECT_NOT_OK(ParseStartupMessage(&data, &msg));
+  }
+  {
+    std::string neg_len("\xff\xff\xff\xff\x00\x03\x00\x00", 8);
+    std::string_view data(neg_len);
+    StartupMessage msg = {};
+    EXPECT_NOT_OK(ParseStartupMessage(&data, &msg));
+  }
+  {
+    // Startup message with len=13 ("user\0", missing value) followed by a Query message.
+    // Must not read across the 13-byte boundary into kQueryTestData.
+    std::string combined =
+        absl::StrCat(std::string("\x00\x00\x00\x0d\x00\x03\x00\x00user\x00", 13), kQueryTestData);
+    std::string_view data(combined);
+    StartupMessage msg = {};
+    EXPECT_NOT_OK(ParseStartupMessage(&data, &msg));
+  }
+  {
+    std::string combined = absl::StrCat(kStartupMsgTestData, kQueryTestData);
+    std::string_view data(combined);
+    StartupMessage msg = {};
+    ASSERT_OK(ParseStartupMessage(&data, &msg));
+    EXPECT_EQ(data, kQueryTestData);
+  }
+}
+
+TEST(PGSQLParseTest, NegativeWireCountsRejectedWithoutLengthError) {
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("portal\x00stmt\x00\xff\xff");
+    BindRequest bind_req;
+    EXPECT_NOT_OK(ParseBindRequest(msg, &bind_req));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("portal\x00stmt\x00\x00\x00\xff\xff");
+    BindRequest bind_req;
+    EXPECT_NOT_OK(ParseBindRequest(msg, &bind_req));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("portal\x00stmt\x00\x00\x00\x00\x01\xff\xff\xff\xfe");
+    BindRequest bind_req;
+    EXPECT_NOT_OK(ParseBindRequest(msg, &bind_req));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("portal\x00stmt\x00\x00\x00\x00\x00\xff\xff");
+    BindRequest bind_req;
+    EXPECT_NOT_OK(ParseBindRequest(msg, &bind_req));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("\xff\xff");
+    RowDesc row_desc;
+    EXPECT_NOT_OK(ParseRowDesc(msg, &row_desc));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("\xff\xff");
+    DataRow data_row;
+    EXPECT_NOT_OK(ParseDataRow(msg, &data_row));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("\x00\x01\xff\xff\xff\xfe");
+    DataRow data_row;
+    EXPECT_NOT_OK(ParseDataRow(msg, &data_row));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("\xff\xff");
+    ParamDesc param_desc;
+    EXPECT_NOT_OK(ParseParamDesc(msg, &param_desc));
+  }
+  {
+    RegularMessage msg;
+    msg.payload = CreateStringView<char>("stmt\x00SELECT 1\x00\xff\xff");
+    Parse parse;
+    EXPECT_NOT_OK(ParseParse(msg, &parse));
+  }
+}
+
 }  // namespace pgsql
 }  // namespace protocols
 }  // namespace stirling

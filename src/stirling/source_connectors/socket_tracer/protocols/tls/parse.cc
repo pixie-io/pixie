@@ -49,11 +49,15 @@ StatusOr<ParseState> ExtractSNIExtension(SharedExtensions* exts, BinaryDecoder* 
     PX_ASSIGN_OR(auto server_name_type, decoder->ExtractBEInt<uint8_t>(),
                  return error::Internal("Failed to extract server name type"));
 
-    // This is the only valid value for server_name_type and corresponds to host_name.
-    DCHECK_EQ(server_name_type, 0);
+    if (server_name_type != 0) {
+      return ParseState::kInvalid;
+    }
 
     PX_ASSIGN_OR(auto server_name_length, decoder->ExtractBEInt<uint16_t>(),
                  return error::Internal("Failed to extract server name length"));
+    if (kSNIExtensionMinimumLength + server_name_length > server_name_list_length) {
+      return ParseState::kInvalid;
+    }
     PX_ASSIGN_OR(auto server_name, decoder->ExtractString(server_name_length),
                  return error::Internal("Failed to extract server name"));
 
@@ -167,10 +171,17 @@ ParseState ParseFullFrame(SharedExtensions* extensions, BinaryDecoder* decoder, 
                  return ParseState::kInvalid);
     PX_ASSIGN_OR(auto extension_length, decoder->ExtractBEInt<uint16_t>(),
                  return ParseState::kInvalid);
+    if (kExtensionMinimumLength + extension_length > extensions_length) {
+      return ParseState::kInvalid;
+    }
 
     if (extension_length > 0) {
       if (extension_type == 0x00) {
-        if (!ExtractSNIExtension(extensions, decoder).ok()) {
+        PX_ASSIGN_OR(std::string_view sni_buf, decoder->ExtractString(extension_length),
+                     return ParseState::kInvalid);
+        BinaryDecoder sni_decoder(sni_buf);
+        auto s = ExtractSNIExtension(extensions, &sni_decoder);
+        if (!s.ok() || s.ValueOrDie() == ParseState::kInvalid) {
           return ParseState::kInvalid;
         }
       } else {

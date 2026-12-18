@@ -48,29 +48,85 @@ ParseState ParseFullFrame(BinaryDecoder* decoder, Frame* frame) {
     return ParseState::kSuccess;
   }
 
-  if (frame_type == Type::kTping || frame_type == Type::kRping) {
+  if (frame_type == Type::kTping || frame_type == Type::kRping || frame_type == Type::kTdrain ||
+      frame_type == Type::kRdrain || frame_type == Type::kRdiscarded) {
+    if (!decoder->eof()) {
+      return ParseState::kInvalid;
+    }
+    return ParseState::kSuccess;
+  }
+
+  if (frame_type == Type::kTdiscarded || frame_type == Type::kTdiscardedOld) {
+    PX_ASSIGN_OR(uint24_t discarded_tag, decoder->ExtractBEInt<uint24_t>(),
+                 return ParseState::kInvalid);
+    PX_UNUSED(discarded_tag);
+    PX_ASSIGN_OR(std::string_view why, decoder->ExtractString(decoder->BufSize()),
+                 return ParseState::kInvalid);
+    frame->why = std::string(why);
+    return ParseState::kSuccess;
+  }
+
+  if (frame_type == Type::kTlease) {
+    if (decoder->BufSize() != sizeof(uint8_t) + sizeof(int64_t)) {
+      return ParseState::kInvalid;
+    }
+    return ParseState::kSuccess;
+  }
+
+  if (frame_type == Type::kRreq) {
+    PX_ASSIGN_OR(frame->reply_status, decoder->ExtractBEInt<uint8_t>(),
+                 return ParseState::kInvalid);
+    return ParseState::kSuccess;
+  }
+
+  if (frame_type == Type::kTreq) {
+    PX_ASSIGN_OR(uint8_t num_keys, decoder->ExtractBEInt<uint8_t>(), return ParseState::kInvalid);
+    for (uint8_t i = 0; i < num_keys; ++i) {
+      PX_ASSIGN_OR(uint8_t key_len, decoder->ExtractBEInt<uint8_t>(), return ParseState::kInvalid);
+      PX_ASSIGN_OR(std::string_view key, decoder->ExtractString(key_len),
+                   return ParseState::kInvalid);
+      PX_UNUSED(key);
+      PX_ASSIGN_OR(uint8_t val_len, decoder->ExtractBEInt<uint8_t>(), return ParseState::kInvalid);
+      PX_ASSIGN_OR(std::string_view val, decoder->ExtractString(val_len),
+                   return ParseState::kInvalid);
+      PX_UNUSED(val);
+    }
     return ParseState::kSuccess;
   }
 
   if (frame_type == Type::kRdispatch) {
     PX_ASSIGN_OR(frame->reply_status, decoder->ExtractBEInt<uint8_t>(),
                  return ParseState::kInvalid);
+  } else if (frame_type != Type::kTdispatch) {
+    return ParseState::kInvalid;
   }
 
   PX_ASSIGN_OR(int16_t num_ctx, decoder->ExtractBEInt<int16_t>(), return ParseState::kInvalid);
+  if (num_ctx < 0) {
+    return ParseState::kInvalid;
+  }
   absl::flat_hash_map<std::string, absl::flat_hash_map<std::string, std::string>> context;
 
   // Parse the key, value context pairs supplied in the Rdispatch/Tdispatch messages.
   // These entries pass distributed tracing context, request deadlines, client id context
   // and retries among others.
   for (int i = 0; i < num_ctx; i++) {
-    PX_ASSIGN_OR(size_t ctx_key_len, decoder->ExtractBEInt<int16_t>(), return ParseState::kInvalid);
+    PX_ASSIGN_OR(int16_t raw_ctx_key_len, decoder->ExtractBEInt<int16_t>(),
+                 return ParseState::kInvalid);
+    if (raw_ctx_key_len < 0) {
+      return ParseState::kInvalid;
+    }
+    size_t ctx_key_len = static_cast<size_t>(raw_ctx_key_len);
 
     PX_ASSIGN_OR(std::string_view ctx_key, decoder->ExtractString(ctx_key_len),
                  return ParseState::kInvalid);
 
-    PX_ASSIGN_OR(size_t ctx_value_len, decoder->ExtractBEInt<int16_t>(),
+    PX_ASSIGN_OR(int16_t raw_ctx_value_len, decoder->ExtractBEInt<int16_t>(),
                  return ParseState::kInvalid);
+    if (raw_ctx_value_len < 0) {
+      return ParseState::kInvalid;
+    }
+    size_t ctx_value_len = static_cast<size_t>(raw_ctx_value_len);
 
     absl::flat_hash_map<std::string, std::string> unpacked_value;
     if (ctx_key == "com.twitter.finagle.Deadline") {
@@ -115,29 +171,70 @@ ParseState ParseFullFrame(BinaryDecoder* decoder, Frame* frame) {
 
 template <>
 ParseState ParseFrame(message_type_t, std::string_view* buf, mux::Frame* frame, NoState*) {
-  BinaryDecoder decoder(*buf);
-
-  PX_ASSIGN_OR(frame->length, decoder.ExtractBEInt<int32_t>(), return ParseState::kInvalid);
-  if (frame->length > buf->length()) {
+  constexpr size_t kLengthFieldBytes = 4;
+  constexpr int32_t kMinFrameBodyLength = 4;
+  if (buf->length() < kLengthFieldBytes) {
     return ParseState::kNeedsMoreData;
   }
 
-  PX_ASSIGN_OR(frame->type, decoder.ExtractBEInt<int8_t>(), return ParseState::kInvalid);
+  BinaryDecoder decoder(*buf);
+
+  PX_ASSIGN_OR(int32_t raw_length, decoder.ExtractBEInt<int32_t>(), return ParseState::kInvalid);
+  if (raw_length < kMinFrameBodyLength) {
+    return ParseState::kInvalid;
+  }
+  frame->length = static_cast<uint32_t>(raw_length);
+  if (static_cast<size_t>(frame->length) + kLengthFieldBytes > buf->length()) {
+    return ParseState::kNeedsMoreData;
+  }
+
+  BinaryDecoder frame_decoder(buf->substr(kLengthFieldBytes, frame->length));
+  PX_ASSIGN_OR(frame->type, frame_decoder.ExtractBEInt<int8_t>(), return ParseState::kInvalid);
   if (!mux::IsMuxType(frame->type)) {
     return ParseState::kInvalid;
   }
 
-  ParseState parse_state = mux::ParseFullFrame(&decoder, frame);
+  ParseState parse_state = mux::ParseFullFrame(&frame_decoder, frame);
   if (parse_state == ParseState::kSuccess) {
-    constexpr int kHeaderLength = 4;
-    buf->remove_prefix(frame->length + kHeaderLength);
+    buf->remove_prefix(static_cast<size_t>(frame->length) + kLengthFieldBytes);
   }
   return parse_state;
 }
 
 template <>
-size_t FindFrameBoundary<mux::Frame>(message_type_t, std::string_view, size_t, NoState*) {
-  // Not implemented.
+size_t FindFrameBoundary<mux::Frame>(message_type_t type, std::string_view buf, size_t start_pos,
+                                     NoState* state) {
+  constexpr size_t kLengthFieldBytes = 4;
+  constexpr int32_t kMinFrameBodyLength = 4;
+  constexpr size_t kMinMuxWireBytes = kLengthFieldBytes + kMinFrameBodyLength;
+
+  if (buf.size() < kMinMuxWireBytes) {
+    return std::string::npos;
+  }
+
+  for (size_t i = start_pos; i + kMinMuxWireBytes <= buf.size(); ++i) {
+    const int8_t raw_type = static_cast<int8_t>(buf[i + kLengthFieldBytes]);
+    if (!mux::IsMuxType(raw_type)) {
+      continue;
+    }
+
+    BinaryDecoder header_decoder(buf.substr(i, kMinMuxWireBytes));
+    auto raw_len_or = header_decoder.ExtractBEInt<int32_t>();
+    if (!raw_len_or.ok()) {
+      continue;
+    }
+    const int32_t raw_len = raw_len_or.ValueOrDie();
+    if (raw_len < kMinFrameBodyLength ||
+        static_cast<size_t>(raw_len) + kLengthFieldBytes > buf.size() - i) {
+      continue;
+    }
+
+    std::string_view candidate = buf.substr(i);
+    mux::Frame probe_frame;
+    if (ParseFrame(type, &candidate, &probe_frame, state) == ParseState::kSuccess) {
+      return i;
+    }
+  }
   return std::string::npos;
 }
 

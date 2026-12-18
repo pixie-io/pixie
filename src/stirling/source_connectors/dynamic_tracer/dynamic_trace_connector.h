@@ -61,10 +61,10 @@ class DynamicTraceConnector : public BCCSourceConnector {
 
   Status StopImpl() override { return Status::OK(); }
 
- private:
   Status AppendRecord(const ::px::stirling::dynamic_tracing::ir::physical::Struct& st,
                       uint32_t asid, std::string_view buf, DataTable* data_table);
 
+ private:
   // Describes the output table column types.
   std::unique_ptr<DynamicDataTableSchema> table_schema_;
 
@@ -80,6 +80,33 @@ class DynamicTraceConnector : public BCCSourceConnector {
 BackedDataElements ConvertFields(
     const google::protobuf::RepeatedPtrField<dynamic_tracing::ir::physical::Field>&
         repeated_fields);
+
+StatusOr<std::string> ParseStructBlobToJSON(
+    const dynamic_tracing::ir::physical::StructSpec& struct_spec, std::string_view bytes);
+
+class StructDecoder {
+ public:
+  explicit StructDecoder(std::string_view buf) : buf_(buf) {}
+
+  template <typename NativeScalarType>
+  StatusOr<NativeScalarType> ExtractField() {
+    if (buf_.size() < sizeof(NativeScalarType)) {
+      return error::ResourceUnavailable("Insufficient number of bytes.");
+    }
+    auto val = ::px::utils::MemCpy<NativeScalarType>(buf_);
+    buf_.remove_prefix(sizeof(NativeScalarType));
+    return val;
+  }
+
+  StatusOr<std::string> ExtractString();
+  StatusOr<std::string> ExtractByteArrayAsHex();
+  StatusOr<std::string> ExtractStructBlobAsJSON(
+      const google::protobuf::RepeatedPtrField<dynamic_tracing::ir::physical::StructSpec>&
+          struct_specs);
+
+ private:
+  std::string_view buf_;
+};
 
 }  // namespace stirling
 }  // namespace px

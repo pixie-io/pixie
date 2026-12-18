@@ -16,7 +16,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "src/stirling/source_connectors/socket_tracer/protocols/amqp/parse.h"
-#include "src/stirling/source_connectors/socket_tracer/protocols/amqp/decode.h"
 
 #include <cstdint>
 #include <initializer_list>
@@ -29,6 +28,7 @@
 #include <absl/container/flat_hash_map.h>
 
 #include "src/common/base/base.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/amqp/decode.h"
 #include "src/stirling/source_connectors/socket_tracer/protocols/amqp/types_gen.h"
 #include "src/stirling/utils/binary_decoder.h"
 
@@ -90,30 +90,24 @@ ParseState ParseFrame(message_type_t type, std::string_view* buf, Frame* packet)
   packet->frame_type = frame_type;
   packet->channel = channel;
   packet->payload_size = payload_size;
-  if (decoder.BufSize() <= payload_size) {
+
+  constexpr size_t kHeaderLength = 7;
+  const size_t frame_size = kHeaderLength + static_cast<size_t>(packet->payload_size) + 1;
+  if (buf->size() < frame_size) {
     return ParseState::kNeedsMoreData;
   }
 
-  // Check end byte is valid
-  const uint8_t frame_end_loc = decoder.Buf().at(packet->payload_size);
-  if (frame_end_loc != kFrameEnd) {
+  if (static_cast<uint8_t>((*buf)[kHeaderLength + packet->payload_size]) != kFrameEnd) {
     return ParseState::kInvalid;
   }
-  // Remove up till start of message payload
-  if (!ProcessPayload(packet, &decoder).ok()) {
+
+  BinaryDecoder payload_decoder(buf->substr(kHeaderLength, packet->payload_size));
+  if (!ProcessPayload(packet, &payload_decoder).ok()) {
     return ParseState::kInvalid;
   }
   packet->full_body_parsed = true;
-  PX_ASSIGN_OR_EXIT(uint8_t frame_end_after_parsing, decoder.ExtractChar());
-  if (frame_end_after_parsing != kFrameEnd) {
-    return ParseState::kInvalid;
-  }
 
-  if (frame_end_loc != kFrameEnd) {
-    return ParseState::kInvalid;
-  }
-
-  *buf = decoder.Buf();
+  buf->remove_prefix(frame_size);
   return ParseState::kSuccess;
 }
 

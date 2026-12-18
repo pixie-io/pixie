@@ -35,7 +35,8 @@ void EraseExpiredStreams(std::chrono::time_point<std::chrono::steady_clock> expi
         std::chrono::time_point<std::chrono::steady_clock>(std::chrono::nanoseconds(timestamp_ns));
 
     if (expiry_timestamp < last_activity) {
-      break;
+      ++iter;
+      continue;
     }
     streams->erase(iter++);
   }
