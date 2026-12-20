@@ -19,19 +19,20 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/gogo/protobuf/jsonpb"
 	"github.com/gogo/protobuf/types"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
-	"gopkg.in/src-d/go-git.v4"
-	"gopkg.in/src-d/go-git.v4/plumbing"
 	"gopkg.in/yaml.v3"
 
 	vpb "px.dev/pixie/src/shared/artifacts/versionspb"
@@ -133,12 +134,8 @@ func parseMirrorsFile(path string) ([]*mirror, error) {
 }
 
 func parseTagsIntoVersionFile(ghRepoName string, repoPath string, artifactName string, outputFile string, mirrorsFile string) error {
-	r, err := git.PlainOpen(repoPath)
-	if err != nil {
-		return err
-	}
-
 	mirrors := []*mirror{}
+	var err error
 	if mirrorsFile != "" {
 		mirrors, err = parseMirrorsFile(mirrorsFile)
 		if err != nil {
@@ -151,39 +148,50 @@ func parseTagsIntoVersionFile(ghRepoName string, repoPath string, artifactName s
 
 	releaseTagPrefix := fmt.Sprintf("release/%s/v", artifactName)
 
-	// TagObjects returns all annotated tag objects regardless if an actual tag ref currently points to them.
-	// Instead of getting annotated tags via TagObjects, we iterate all the actual tag references
-	// and then skip the ones that don't have an associated TagObject.
-	tags, err := r.Tags()
+	// Iterate actual tag refs and skip lightweight tags (only annotated tags have objecttype == "tag").
+	cmd := exec.Command(
+		"git", "-C", repoPath, "for-each-ref",
+		"--format=%(objecttype)%00%(refname:strip=2)%00%(taggerdate:iso8601-strict)%00%(*objectname)%00%(contents)%1e",
+		"refs/tags/"+releaseTagPrefix+"*",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return err
+		return fmt.Errorf("git for-each-ref failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
-	err = tags.ForEach(func(ref *plumbing.Reference) error {
-		tag, err := r.TagObject(ref.Hash())
-		switch err {
-		case nil:
-		case plumbing.ErrObjectNotFound:
-			return nil
-		default:
-			return err
+	for _, record := range bytes.Split(out, []byte{0x1e}) {
+		record = bytes.TrimLeft(record, "\r\n")
+		if len(record) == 0 {
+			continue
 		}
-
-		if !strings.HasPrefix(tag.Name, releaseTagPrefix) {
-			return nil
+		fields := bytes.SplitN(record, []byte{0x00}, 5)
+		if len(fields) != 5 {
+			continue
 		}
-
-		versionStr := strings.TrimPrefix(tag.Name, releaseTagPrefix)
-		tpb, err := types.TimestampProto(tag.Tagger.When)
+		if string(fields[0]) != "tag" {
+			continue
+		}
+		tagName := string(fields[1])
+		if !strings.HasPrefix(tagName, releaseTagPrefix) {
+			continue
+		}
+		tagTime, err := time.Parse(time.RFC3339, string(fields[2]))
+		if err != nil {
+			return fmt.Errorf("failed to parse tagger date %q for tag %q: %w", string(fields[2]), tagName, err)
+		}
+		tpb, err := types.TimestampProto(tagTime)
 		if err != nil {
 			return err
 		}
 
+		versionStr := strings.TrimPrefix(tagName, releaseTagPrefix)
 		artifact := &vpb.Artifact{
 			Timestamp:  tpb,
-			CommitHash: tag.Target.String(),
+			CommitHash: string(fields[3]),
 			VersionStr: versionStr,
-			Changelog:  tag.Message,
+			Changelog:  string(fields[4]),
 		}
 		if len(mirrors) == 0 {
 			artifact.AvailableArtifacts = availableArtifacts(artifactName)
@@ -194,10 +202,6 @@ func parseTagsIntoVersionFile(ghRepoName string, repoPath string, artifactName s
 		if len(artifact.AvailableArtifacts) > 0 || len(artifact.AvailableArtifactMirrors) > 0 {
 			as.Artifact = append(as.Artifact, artifact)
 		}
-		return nil
-	})
-	if err != nil {
-		return err
 	}
 
 	m := jsonpb.Marshaler{}
