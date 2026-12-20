@@ -18,7 +18,10 @@
 
 package util
 
-import "math/rand"
+import (
+	"fmt"
+	"math/rand"
+)
 
 const (
 	randAllocSize = 128 * 1024 * 1024
@@ -38,6 +41,12 @@ func init() {
 // We pre-allocate a large buffer of random data and just read from that buffer at random
 // offsets. If you request enough data, there will certainly be large repeating sequences.
 func RandPrintable(size int) []byte {
+	if size < 0 {
+		return nil
+	}
+	if size > randAllocSize {
+		panic(fmt.Sprintf("RandPrintable size %d exceeds max %d", size, randAllocSize))
+	}
 	out := make([]byte, size)
 	w := 0
 	for w < size {
