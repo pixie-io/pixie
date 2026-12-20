@@ -396,12 +396,21 @@ class AgentMetadataState : NotCopyable {
   void MarkUPIDAsStopped(UPID upid, int64_t ts) {
     auto* pid_info = GetPIDByUPID(upid);
     if (pid_info != nullptr) {
-      pid_info->set_stop_time_ns(ts);
+      const int64_t effective_ts = (ts > 0) ? ts : 1;
+      if (pid_info->stop_time_ns() == 0) {
+        pid_info->set_stop_time_ns(effective_ts);
+      }
       upids_.erase(upid);
     } else {
       DCHECK(!upids_.contains(upid));
     }
   }
+
+  size_t NumStoppedPIDs() const {
+    return (pids_by_upid_.size() >= upids_.size()) ? (pids_by_upid_.size() - upids_.size()) : 0;
+  }
+
+  void CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns, size_t max_stopped_pids = 0);
 
   const absl::flat_hash_map<UPID, PIDInfoUPtr>& pids_by_upid() const { return pids_by_upid_; }
 

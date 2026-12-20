@@ -20,6 +20,10 @@
 #include <google/protobuf/text_format.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <vector>
+
+#include "src/common/testing/event/simulated_time_system.h"
 #include "src/common/testing/testing.h"
 #include "src/shared/metadata/metadata_state.h"
 
@@ -719,6 +723,112 @@ TEST(K8sMetadataStateTest, CleanupExpiredMetadata) {
     const DeploymentInfo* deployment_info = state.DeploymentInfoByID("deployment_uid");
     ASSERT_EQ(deployment_info, nullptr);
   }
+}
+
+TEST(AgentMetadataStatePIDTest, MarkUPIDAsStoppedClampsZeroAndPreservesStopTime) {
+  event::SimulatedTimeSystem time_system(std::chrono::steady_clock::now(),
+                                         std::chrono::system_clock::now());
+  AgentMetadataState state("host0", /*asid*/ 7, /*pid*/ 42, sole::uuid4(), "pod0", sole::uuid4(),
+                           "vizier0", "pl", &time_system);
+
+  const UPID upid1(7, 101, 1000);
+  const UPID upid2(7, 102, 2000);
+  state.AddUPID(upid1, std::make_unique<PIDInfo>(upid1, "/bin/app1", "app1", "cid0"));
+  state.AddUPID(upid2, std::make_unique<PIDInfo>(upid2, "/bin/app2", "app2", "cid0"));
+
+  EXPECT_EQ(2U, state.upids().size());
+  EXPECT_EQ(0U, state.NumStoppedPIDs());
+
+  // ts <= 0 must be clamped to 1 so stop_time_ns() == 0 remains reserved for active PIDs.
+  state.MarkUPIDAsStopped(upid1, 0);
+  ASSERT_NE(nullptr, state.GetPIDByUPID(upid1));
+  EXPECT_EQ(1, state.GetPIDByUPID(upid1)->stop_time_ns());
+  EXPECT_FALSE(state.upids().contains(upid1));
+  EXPECT_EQ(1U, state.NumStoppedPIDs());
+
+  // Repeated calls must preserve the original stop timestamp.
+  state.MarkUPIDAsStopped(upid1, 5000);
+  EXPECT_EQ(1, state.GetPIDByUPID(upid1)->stop_time_ns());
+
+  state.MarkUPIDAsStopped(upid2, 3000);
+  ASSERT_NE(nullptr, state.GetPIDByUPID(upid2));
+  EXPECT_EQ(3000, state.GetPIDByUPID(upid2)->stop_time_ns());
+  EXPECT_TRUE(state.upids().empty());
+  EXPECT_EQ(2U, state.NumStoppedPIDs());
+}
+
+TEST(AgentMetadataStatePIDTest, CleanupExpiredPIDsTTLRetention) {
+  event::SimulatedTimeSystem time_system(std::chrono::steady_clock::now(),
+                                         std::chrono::system_clock::now());
+  AgentMetadataState state("host0", /*asid*/ 7, /*pid*/ 42, sole::uuid4(), "pod0", sole::uuid4(),
+                           "vizier0", "pl", &time_system);
+
+  const UPID active_upid(7, 100, 1000);
+  const UPID expired_upid(7, 101, 1100);
+  const UPID recent_upid(7, 102, 1200);
+
+  state.AddUPID(active_upid, std::make_unique<PIDInfo>(active_upid, "/bin/a", "a", "cid0"));
+  state.AddUPID(expired_upid, std::make_unique<PIDInfo>(expired_upid, "/bin/b", "b", "cid0"));
+  state.AddUPID(recent_upid, std::make_unique<PIDInfo>(recent_upid, "/bin/c", "c", "cid0"));
+
+  state.MarkUPIDAsStopped(expired_upid, 2000);
+  state.MarkUPIDAsStopped(recent_upid, 2500);
+
+  state.CleanupExpiredPIDs(/*now*/ 3100, /*retention_time_ns*/ 1000);
+
+  EXPECT_TRUE(state.upids().contains(active_upid));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(active_upid));
+  EXPECT_EQ(nullptr, state.GetPIDByUPID(expired_upid));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(recent_upid));
+  EXPECT_EQ(1U, state.NumStoppedPIDs());
+}
+
+TEST(AgentMetadataStatePIDTest, CleanupExpiredPIDsMaxStoppedCap) {
+  event::SimulatedTimeSystem time_system(std::chrono::steady_clock::now(),
+                                         std::chrono::system_clock::now());
+  AgentMetadataState state("host0", /*asid*/ 7, /*pid*/ 42, sole::uuid4(), "pod0", sole::uuid4(),
+                           "vizier0", "pl", &time_system);
+
+  const UPID active1(7, 10, 100);
+  const UPID active2(7, 11, 200);
+  const UPID stopped_oldest(7, 20, 300);
+  const UPID stopped_tie_low(7, 21, 400);
+  const UPID stopped_tie_high(7, 22, 500);
+  const UPID stopped_newer1(7, 23, 600);
+  const UPID stopped_newer2(7, 24, 700);
+  ASSERT_LT(stopped_tie_low.value(), stopped_tie_high.value());
+
+  state.AddUPID(active1, std::make_unique<PIDInfo>(active1, "/bin/a1", "a1", "cid0"));
+  state.AddUPID(active2, std::make_unique<PIDInfo>(active2, "/bin/a2", "a2", "cid0"));
+  state.AddUPID(stopped_oldest, std::make_unique<PIDInfo>(stopped_oldest, "/bin/s0", "s0", "cid0"));
+  state.AddUPID(stopped_tie_low,
+                std::make_unique<PIDInfo>(stopped_tie_low, "/bin/s1", "s1", "cid0"));
+  state.AddUPID(stopped_tie_high,
+                std::make_unique<PIDInfo>(stopped_tie_high, "/bin/s2", "s2", "cid0"));
+  state.AddUPID(stopped_newer1, std::make_unique<PIDInfo>(stopped_newer1, "/bin/s3", "s3", "cid0"));
+  state.AddUPID(stopped_newer2, std::make_unique<PIDInfo>(stopped_newer2, "/bin/s4", "s4", "cid0"));
+
+  state.MarkUPIDAsStopped(stopped_oldest, 1000);
+  state.MarkUPIDAsStopped(stopped_tie_low, 2000);
+  state.MarkUPIDAsStopped(stopped_tie_high, 2000);
+  state.MarkUPIDAsStopped(stopped_newer1, 3000);
+  state.MarkUPIDAsStopped(stopped_newer2, 4000);
+
+  state.CleanupExpiredPIDs(/*now*/ 5000, /*retention_time_ns*/ 100000, /*max_stopped_pids*/ 3);
+
+  EXPECT_EQ(2U, state.upids().size());
+  EXPECT_TRUE(state.upids().contains(active1));
+  EXPECT_TRUE(state.upids().contains(active2));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(active1));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(active2));
+
+  EXPECT_EQ(3U, state.NumStoppedPIDs());
+  EXPECT_EQ(5U, state.pids_by_upid().size());
+  EXPECT_EQ(nullptr, state.GetPIDByUPID(stopped_oldest));
+  EXPECT_EQ(nullptr, state.GetPIDByUPID(stopped_tie_low));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(stopped_tie_high));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(stopped_newer1));
+  EXPECT_NE(nullptr, state.GetPIDByUPID(stopped_newer2));
 }
 
 }  // namespace md
