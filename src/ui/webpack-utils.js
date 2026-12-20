@@ -17,7 +17,7 @@
  */
 
 const archiver = require('archiver');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const { dirname } = require('path');
 const YAML = require('yaml');
@@ -25,14 +25,11 @@ const YAML = require('yaml');
 
 // Reads the YAML file from the given sops file.
 function readYAMLFile(filePath, isEncrypted) {
-  const cleanedPath = filePath.replace(/\//g, '\\/');
   let results;
   if (isEncrypted) {
-    results = execSync(`sops --decrypt ${cleanedPath}`, { stdio: ['pipe', 'pipe', 'ignore'] });
+    results = execFileSync('sops', ['--decrypt', filePath], { stdio: ['pipe', 'pipe', 'ignore'] });
   } else {
-    // Don't try to change this to `fs.readFileSync` to avoid the useless cat:
-    // readFileSync can't find this path, cat can.
-    results = execSync(`cat ${cleanedPath}`, { stdio: ['pipe', 'pipe', 'ignore'] });
+    results = fs.readFileSync(filePath);
   }
   return YAML.parse(results.toString());
 }
