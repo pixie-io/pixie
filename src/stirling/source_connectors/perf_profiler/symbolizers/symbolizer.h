@@ -55,6 +55,11 @@ class Symbolizer : public NotCopyable {
   virtual void IterationPreTick() = 0;
 
   /**
+   * Performs any postprocessing that should happen after each symbolization iteration.
+   */
+  virtual void IterationPostTick() {}
+
+  /**
    * Delete the state associated with a symbolizer created by a previous call to GetSymbolizerFn
    */
   virtual void DeleteUPID(const struct upid_t& upid) = 0;

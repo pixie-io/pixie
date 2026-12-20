@@ -476,6 +476,72 @@ TEST_F(BCCSymbolizerTest, Caching) {
   }
 }
 
+TEST_F(BCCSymbolizerTest, IterationPostTickReleasesUnderlyingSymCaches) {
+  const uint32_t pid = getpid();
+  const struct upid_t this_upid = {.pid = pid, .start_time_ticks = 0};
+  std::string_view kKernelSymbolName = "cpu_detect";
+  ASSERT_OK_AND_ASSIGN(const uint64_t kaddr, GetKernelSymAddr(kKernelSymbolName));
+
+  auto* raw_bcc_symbolizer = static_cast<BCCSymbolizer*>(symbolizer_.get());
+  EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Symbolizer> symbolizer_uptr,
+                       CachingSymbolizer::Create(std::move(symbolizer_)));
+  CachingSymbolizer& symbolizer = *static_cast<CachingSymbolizer*>(symbolizer_uptr.get());
+
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    auto k_symbolize = symbolizer.GetSymbolizerFn(profiler::kKernelUPID);
+    EXPECT_EQ(u_symbolize(kFooAddr), "test::foo()");
+    EXPECT_EQ(std::string(k_symbolize(kaddr)), kKernelSymbolName);
+    EXPECT_EQ(symbolizer.stat_accesses(), 2);
+    EXPECT_EQ(symbolizer.stat_hits(), 0);
+    EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 2U);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 2U);
+  }
+
+  symbolizer.IterationPostTick();
+  EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+  EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 2U);
+
+  // Cached user and kernel symbol hits are served from CachingSymbolizer without reloading
+  // BCCSymbolizer.
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    auto k_symbolize = symbolizer.GetSymbolizerFn(profiler::kKernelUPID);
+    EXPECT_EQ(u_symbolize(kFooAddr), "test::foo()");
+    EXPECT_EQ(std::string(k_symbolize(kaddr)), kKernelSymbolName);
+    EXPECT_EQ(symbolizer.stat_accesses(), 4);
+    EXPECT_EQ(symbolizer.stat_hits(), 2);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+  }
+
+  // An uncached address lazily reloads BCCSymbolizer, populates CachingSymbolizer, and is released
+  // again on the next IterationPostTick().
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    EXPECT_EQ(u_symbolize(kBarAddr), "test::bar()");
+    EXPECT_EQ(symbolizer.stat_accesses(), 5);
+    EXPECT_EQ(symbolizer.stat_hits(), 2);
+    EXPECT_EQ(symbolizer.GetNumberOfSymbolsCached(), 3U);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 1U);
+  }
+
+  symbolizer.IterationPostTick();
+  EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+
+  {
+    auto u_symbolize = symbolizer.GetSymbolizerFn(this_upid);
+    auto k_symbolize = symbolizer.GetSymbolizerFn(profiler::kKernelUPID);
+    EXPECT_EQ(u_symbolize(kFooAddr), "test::foo()");
+    EXPECT_EQ(u_symbolize(kBarAddr), "test::bar()");
+    EXPECT_EQ(std::string(k_symbolize(kaddr)), kKernelSymbolName);
+    EXPECT_EQ(symbolizer.stat_accesses(), 8);
+    EXPECT_EQ(symbolizer.stat_hits(), 5);
+    EXPECT_EQ(raw_bcc_symbolizer->num_sym_caches(), 0U);
+  }
+}
+
 // Expect that upids for Java processes (that we attempt to symbolize) are inserted to global set.
 TEST_F(BCCSymbolizerTest, JavaProcessBeingTracked) {
   PX_SET_FOR_SCOPE(FLAGS_stirling_profiler_java_agent_libs, GetAgentLibsFlagValueForTesting());
