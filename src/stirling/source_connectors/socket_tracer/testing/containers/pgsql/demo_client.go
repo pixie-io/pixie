@@ -58,7 +58,8 @@ func main() {
 	psqlInfo := fmt.Sprintf("host=%s port=%s user=%s password=%s sslmode=disable connect_timeout=5",
 		hostPort[0], hostPort[1], *user, *password)
 
-	log.Printf("Connecting to postgres: %s", psqlInfo)
+	log.Printf("Connecting to postgres: host=%s port=%s user=%s sslmode=disable connect_timeout=5",
+		hostPort[0], hostPort[1], *user)
 
 	db, err := sqlx.Connect("postgres", psqlInfo)
 	if err != nil {

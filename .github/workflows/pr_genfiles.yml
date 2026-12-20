@@ -77,6 +77,7 @@ jobs:
         if [[ $(git status --porcelain=v1 | wc -l) -ne 0 ]]; then
           echo "Please update generated files by running the appropriate script."
           echo "Changed files:"
+          git status --porcelain=v1
           git diff --name-only
           exit 1
         fi

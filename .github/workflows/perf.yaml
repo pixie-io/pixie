@@ -64,10 +64,10 @@ jobs:
       id: parse
       run: |
         args="${{ steps.command.outputs.command-arguments }}"
-        suites="$(echo ${args} | cut -d" " -f1)"
+        suites="$(echo "${args}" | cut -d" " -f1)"
         tags="$(echo "${args}" | cut -s -d" " -f2)"
-        echo "suites=${suites}" >> $GITHUB_OUTPUT
-        echo "tags=${tags}" >> $GITHUB_OUTPUT
+        echo "suites=${suites}" >> "$GITHUB_OUTPUT"
+        echo "tags=${tags}" >> "$GITHUB_OUTPUT"
     - name: Add default tags
       id: default-tags
       run: |
@@ -77,7 +77,7 @@ jobs:
           tags="${tags},"
         fi
         tags="${tags}${default_tags}"
-        echo "tags=${tags}" >> $GITHUB_OUTPUT
+        echo "tags=${tags}" >> "$GITHUB_OUTPUT"
   pr-perf-eval:
     name: PR Performance Evaluation
     needs: pr-perf-setup
@@ -95,9 +95,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410  # v6.4.1
+      env:
+        EXPERIMENTS_JSON: ${{ needs.pr-perf-eval.outputs.experiments }}
       with:
         script: |
-          const experiments = JSON.parse('${{ needs.pr-perf-eval.outputs.experiments }}');
+          const experiments = JSON.parse(process.env.EXPERIMENTS_JSON || '[]');
           let comment = `Perf eval finished:
             | Suite | Experiment Name | URL |
             | ----- | --------------- | --- |
