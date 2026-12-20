@@ -14,7 +14,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-load("//bazel:pl_build_system.bzl", "pl_cc_bpf_test", "pl_cc_library")
+load("//bazel:pl_build_system.bzl", "pl_cc_bpf_test", "pl_cc_library", "pl_cc_test")
 
 package(default_visibility = ["//src/stirling:__pkg__"])
 
@@ -33,6 +33,15 @@ pl_cc_library(
         "//src/stirling/core:cc_library",
         "//src/stirling/source_connectors/proc_exit/bcc_bpf:proc_exit_trace",
         "//src/stirling/source_connectors/proc_exit/bcc_bpf_intf:cc_library",
+    ],
+)
+
+pl_cc_test(
+    name = "proc_exit_connector_test",
+    srcs = ["proc_exit_connector_test.cc"],
+    deps = [
+        ":cc_library",
+        "//src/stirling/testing:cc_library",
     ],
 )
 
