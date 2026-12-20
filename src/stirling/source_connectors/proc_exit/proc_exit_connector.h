@@ -34,6 +34,8 @@ namespace px {
 namespace stirling {
 namespace proc_exit_tracer {
 
+void HandleProcExitEventLoss(void* cb_cookie, uint64_t lost);
+
 // This connector is not registered yet, so it has no effect.
 class ProcExitConnector : public BCCSourceConnector {
  public:
@@ -52,6 +54,8 @@ class ProcExitConnector : public BCCSourceConnector {
   ~ProcExitConnector() override = default;
 
   void AcceptProcExitEvent(const struct proc_exit_event_t& event);
+  void AcceptProcExitEventLoss(uint64_t lost);
+  double ProcExitEventLossCount() const { return proc_exit_event_loss_counter_.Value(); }
 
  protected:
   explicit ProcExitConnector(std::string_view name);
@@ -72,6 +76,7 @@ class ProcExitConnector : public BCCSourceConnector {
   prometheus::Counter& java_proc_crashed_counter_;
   prometheus::Counter& java_proc_crashed_with_profiler_counter_;
   prometheus::Counter& java_proc_crashed_without_profiler_counter_;
+  prometheus::Counter& proc_exit_event_loss_counter_;
   StirlingMonitor& monitor_ = *StirlingMonitor::GetInstance();
 };
 
