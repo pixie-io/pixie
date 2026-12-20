@@ -1392,3 +1392,186 @@ func TestMonitor_repairVizier_consolidateVizierDeployments(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitor_reconcileStatus_UIDCheck(t *testing.T) {
+	t.Run("refuses to overwrite status and quits when UID mismatches", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		statusUpdated := false
+		get := func(
+			ctx context.Context,
+			namespacedName k8stypes.NamespacedName,
+			obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			vz := obj.(*v1alpha1.Vizier)
+			vz.Name = namespacedName.Name
+			vz.Namespace = namespacedName.Namespace
+			vz.UID = "uid-new"
+			vz.Status.VizierPhase = v1alpha1.VizierPhaseNone
+			vz.Status.ReconciliationPhase = v1alpha1.ReconciliationPhaseNone
+			return nil
+		}
+		statusUpdate := func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			statusUpdated = true
+			return nil
+		}
+
+		monitor := &VizierMonitor{
+			ctx:            ctx,
+			cancel:         cancel,
+			namespace:      "pl",
+			namespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+			expectedUID:    "uid-old",
+			vzGet:          get,
+			vzUpdate:       statusUpdate,
+			podStates:      &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)},
+			nodeState:      okState(),
+			pvcState:       okState(),
+			certState:      okState(),
+		}
+
+		monitor.reconcileStatus()
+
+		assert.False(t, statusUpdated)
+		assert.ErrorIs(t, ctx.Err(), context.Canceled)
+	})
+
+	t.Run("updates status when UID matches", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var updatedPhase v1alpha1.VizierPhase
+		statusUpdated := false
+		get := func(
+			ctx context.Context,
+			namespacedName k8stypes.NamespacedName,
+			obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			vz := obj.(*v1alpha1.Vizier)
+			vz.Name = namespacedName.Name
+			vz.Namespace = namespacedName.Namespace
+			vz.UID = "uid-current"
+			return nil
+		}
+		statusUpdate := func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			statusUpdated = true
+			updatedPhase = obj.(*v1alpha1.Vizier).Status.VizierPhase
+			return nil
+		}
+
+		monitor := &VizierMonitor{
+			ctx:            ctx,
+			cancel:         cancel,
+			clientset:      testclient.NewSimpleClientset(),
+			namespace:      "pl",
+			namespacedName: k8stypes.NamespacedName{Namespace: "pl", Name: "pixie"},
+			expectedUID:    "uid-current",
+			httpClient:     &FakeHTTPClient{responses: map[string]string{}},
+			vzGet:          get,
+			vzUpdate:       statusUpdate,
+			podStates:      &concurrentPodMap{unsafeMap: make(map[string]map[string]*podWrapper)},
+			nodeState:      okState(),
+			pvcState:       okState(),
+			certState:      okState(),
+		}
+
+		monitor.reconcileStatus()
+
+		assert.True(t, statusUpdated)
+		assert.Equal(t, v1alpha1.VizierPhaseUnhealthy, updatedPhase)
+		assert.NoError(t, ctx.Err())
+	})
+
+	t.Run("skips status update when monitor already quit", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		getCalled := false
+		statusUpdated := false
+
+		monitor := &VizierMonitor{
+			ctx:         ctx,
+			cancel:      cancel,
+			expectedUID: "uid-current",
+			vzGet: func(
+				ctx context.Context,
+				namespacedName k8stypes.NamespacedName,
+				obj client.Object,
+				opts ...client.GetOption,
+			) error {
+				getCalled = true
+				return nil
+			},
+			vzUpdate: func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				statusUpdated = true
+				return nil
+			},
+		}
+
+		monitor.Quit()
+		monitor.reconcileStatus()
+
+		assert.False(t, getCalled)
+		assert.False(t, statusUpdated)
+	})
+}
+
+func TestMonitor_repairVizier_UIDMismatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	specUpdated := false
+	statusUpdated := false
+	cs := testclient.NewSimpleClientset(&appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pl-etcd",
+			Namespace: "pl",
+		},
+	})
+
+	monitor := &VizierMonitor{
+		ctx:         ctx,
+		cancel:      cancel,
+		clientset:   cs,
+		namespace:   "pl",
+		expectedUID: "uid-old",
+		vzGet: func(
+			ctx context.Context,
+			namespacedName k8stypes.NamespacedName,
+			obj client.Object,
+			opts ...client.GetOption,
+		) error {
+			vz := obj.(*v1alpha1.Vizier)
+			vz.UID = "uid-new"
+			return nil
+		},
+		vzSpecUpdate: func(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+			specUpdated = true
+			return nil
+		},
+		vzUpdate: func(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			statusUpdated = true
+			return nil
+		},
+	}
+
+	err := monitor.repairVizier(&vizierState{Reason: status.MetadataPVCStorageClassUnavailable})
+	assert.NoError(t, err)
+	assert.False(t, specUpdated)
+	assert.False(t, statusUpdated)
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
+
+	// Reset context to verify EtcdPodsCrashing also aborts before deleting pl-etcd when UID mismatches.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	monitor.ctx = ctx2
+	monitor.cancel = cancel2
+
+	err = monitor.repairVizier(&vizierState{Reason: status.EtcdPodsCrashing})
+	assert.NoError(t, err)
+	assert.False(t, statusUpdated)
+	assert.ErrorIs(t, ctx2.Err(), context.Canceled)
+	_, getErr := cs.AppsV1().StatefulSets("pl").Get(context.Background(), "pl-etcd", metav1.GetOptions{})
+	assert.NoError(t, getErr)
+}

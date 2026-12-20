@@ -125,6 +125,7 @@ type VizierMonitor struct {
 
 	namespace         string
 	namespacedName    types.NamespacedName
+	expectedUID       types.UID
 	devCloudNamespace string
 
 	podStates *concurrentPodMap
@@ -217,14 +218,12 @@ func (m *VizierMonitor) onDeletePod(obj interface{}) {
 
 func (m *VizierMonitor) watchK8sPods() {
 	informer := m.factory.Core().V1().Pods().Informer()
-	stopper := make(chan struct{})
-	defer close(stopper)
 	_, _ = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    m.onAddPod,
 		UpdateFunc: m.onUpdatePod,
 		DeleteFunc: m.onDeletePod,
 	})
-	informer.Run(stopper)
+	informer.Run(m.ctx.Done())
 }
 
 func (m *VizierMonitor) watchCerts() {
@@ -235,6 +234,7 @@ func (m *VizierMonitor) watchCerts() {
 
 	timer := time.NewTicker(24 * time.Hour)
 	go func() {
+		defer timer.Stop()
 		for {
 			select {
 			case <-m.ctx.Done():
@@ -603,10 +603,12 @@ func getPEMCrashingState(pods *concurrentPodMap) *vizierState {
 func (m *VizierMonitor) getVizierState(vz *pixiev1alpha1.Vizier) *vizierState {
 	// Check the latest vizier version, and current vizier version first. Regardless of
 	// whether the vizier pods are running, we consider the cluster in a degraded state.
-	atClient := cloudpb.NewArtifactTrackerClient(m.cloudClient)
-	vzVersionState := getVizierVersionState(atClient, vz)
-	if vzVersionState != nil && !isOk(vzVersionState) {
-		return vzVersionState
+	if m.cloudClient != nil {
+		atClient := cloudpb.NewArtifactTrackerClient(m.cloudClient)
+		vzVersionState := getVizierVersionState(atClient, vz)
+		if vzVersionState != nil && !isOk(vzVersionState) {
+			return vzVersionState
+		}
 	}
 
 	if !isOk(m.certState) {
@@ -662,6 +664,13 @@ func (m *VizierMonitor) getVizierState(vz *pixiev1alpha1.Vizier) *vizierState {
 	return okState()
 }
 
+func (m *VizierMonitor) matchesExpectedVizier(vz *pixiev1alpha1.Vizier) bool {
+	if m.expectedUID == "" {
+		return true
+	}
+	return vz.UID == m.expectedUID
+}
+
 func (m *VizierMonitor) statusAggregator(nodeStateCh, pvcStateCh <-chan *vizierState) {
 	for {
 		select {
@@ -679,10 +688,22 @@ func (m *VizierMonitor) statusAggregator(nodeStateCh, pvcStateCh <-chan *vizierS
 			log.WithError(err).Error("Failed to get vizier")
 			continue
 		}
+		if !m.matchesExpectedVizier(vz) {
+			log.WithFields(log.Fields{
+				"expectedUID": m.expectedUID,
+				"actualUID":   vz.UID,
+			}).Info("Vizier UID changed, stopping stale status aggregator")
+			m.Quit()
+			return
+		}
 	}
 }
 
 func (m *VizierMonitor) repairVizier(state *vizierState) error {
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return nil
+	}
+
 	// Input validation: Return if state is good
 	if state.Reason == "" {
 		log.Warn("Vizier seems to have repaired itself")
@@ -707,6 +728,14 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 			log.WithError(err).Error("Failed to get vizier")
 			return err
 		}
+		if !m.matchesExpectedVizier(vz) {
+			log.WithFields(log.Fields{
+				"expectedUID": m.expectedUID,
+				"actualUID":   vz.UID,
+			}).Info("Vizier UID changed, aborting autorepair")
+			m.Quit()
+			return nil
+		}
 
 		vz.Spec.UseEtcdOperator = true
 		err = m.vzSpecUpdate(m.ctx, vz)
@@ -718,19 +747,28 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 		log.Info("Successfully switched to etcd backed metadata store")
 	} else if state.Reason == status.EtcdPodsCrashing {
 		log.Info("Etcd detected to be crashing, attempting to restart etcd")
+		vz := &pixiev1alpha1.Vizier{}
+		err := m.vzGet(context.Background(), m.namespacedName, vz)
+		if err != nil {
+			log.WithError(err).Error("Failed to get vizier")
+			return err
+		}
+		if !m.matchesExpectedVizier(vz) {
+			log.WithFields(log.Fields{
+				"expectedUID": m.expectedUID,
+				"actualUID":   vz.UID,
+			}).Info("Vizier UID changed, aborting autorepair")
+			m.Quit()
+			return nil
+		}
+
 		// Delete etcd, deploy will trigger a new statefulset to startup.
-		err := m.clientset.AppsV1().StatefulSets(m.namespace).Delete(m.ctx, "pl-etcd", metav1.DeleteOptions{})
+		err = m.clientset.AppsV1().StatefulSets(m.namespace).Delete(m.ctx, "pl-etcd", metav1.DeleteOptions{})
 		if err != nil {
 			log.WithError(err).Error("Failed to delete etcd statefulset")
 			return err
 		}
 		// Trigger redeploy.
-		vz := &pixiev1alpha1.Vizier{}
-		err = m.vzGet(context.Background(), m.namespacedName, vz)
-		if err != nil {
-			log.WithError(err).Error("Failed to get vizier")
-			return err
-		}
 		if len(vz.Status.Checksum) > 2 {
 			vz.Status.Checksum = vz.Status.Checksum[2:]
 		}
@@ -745,6 +783,14 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 		if err != nil {
 			log.WithError(err).Error("Failed to fetch Vizier")
 			return err
+		}
+		if !m.matchesExpectedVizier(vz) {
+			log.WithFields(log.Fields{
+				"expectedUID": m.expectedUID,
+				"actualUID":   vz.UID,
+			}).Info("Vizier UID changed, aborting autorepair")
+			m.Quit()
+			return nil
 		}
 
 		err = deployCerts(context.Background(), m.namespace, vz, m.clientset, m.restConfig, true)
@@ -762,36 +808,56 @@ func (m *VizierMonitor) repairVizier(state *vizierState) error {
 	return nil
 }
 
+func (m *VizierMonitor) reconcileStatus() {
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return
+	}
+
+	vz := &pixiev1alpha1.Vizier{}
+	err := m.vzGet(context.Background(), m.namespacedName, vz)
+	if err != nil {
+		log.WithError(err).Error("Failed to get vizier")
+		return
+	}
+	if !m.matchesExpectedVizier(vz) {
+		log.WithFields(log.Fields{
+			"expectedUID": m.expectedUID,
+			"actualUID":   vz.UID,
+		}).Info("Vizier UID changed, stopping stale status reconciler")
+		m.Quit()
+		return
+	}
+
+	vizierState := m.getVizierState(vz)
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return
+	}
+	vz.SetStatus(vizierState.Reason)
+
+	err = m.vzUpdate(context.Background(), vz)
+	if err != nil {
+		log.WithError(err).Error("Failed to update vizier status")
+	}
+
+	if !isOk(vizierState) {
+		err := m.repairVizier(vizierState)
+		if err != nil {
+			log.WithError(err).Info("Failed to autorepair vizier")
+		}
+	}
+}
+
 // runReconciler periodically evaluates the state of the Vizier Cluster and sends the state as an update.
 func (m *VizierMonitor) runReconciler() {
 	t := time.NewTicker(statuszCheckInterval)
+	defer t.Stop()
 	for {
 		select {
 		case <-m.ctx.Done():
 			log.Info("Received cancel, stopping status reconciler")
 			return
 		case <-t.C:
-			vz := &pixiev1alpha1.Vizier{}
-			err := m.vzGet(context.Background(), m.namespacedName, vz)
-			if err != nil {
-				log.WithError(err).Error("Failed to get vizier")
-				continue
-			}
-
-			vizierState := m.getVizierState(vz)
-			vz.SetStatus(vizierState.Reason)
-
-			err = m.vzUpdate(context.Background(), vz)
-			if err != nil {
-				log.WithError(err).Error("Failed to update vizier status")
-			}
-
-			if !isOk(vizierState) {
-				err := m.repairVizier(vizierState)
-				if err != nil {
-					log.WithError(err).Info("Failed to autorepair vizier")
-				}
-			}
+			m.reconcileStatus()
 		}
 	}
 }
@@ -836,7 +902,7 @@ func queryPodStatusz(client HTTPClient, pod *v1.Pod) (bool, string) {
 
 // Quit stops the VizierMonitor from monitoring the vizier in the given namespace.
 func (m *VizierMonitor) Quit() {
-	if m.ctx != nil {
+	if m.cancel != nil {
 		m.cancel()
 	}
 }

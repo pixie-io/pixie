@@ -59,6 +59,11 @@ import (
 const (
 	// DeploySuccess is the successful deploy const.
 	DeploySuccess = "successfulDeploy"
+
+	vizierCRName             = "pixie"
+	vizierResourceLabel      = "vizier-name=" + vizierCRName
+	vizierDeleteWaitTimeout  = 90 * time.Second
+	vizierDeletePollInterval = 1 * time.Second
 )
 
 // BlockListedLabels are labels that we won't allow users to specify, since these are labels that we
@@ -542,8 +547,21 @@ func deploy(cloudConn *grpc.ClientConn, clientset *kubernetes.Clientset, vzClien
 	})
 
 	vzCRDJob := newTaskWrapper("Installing Vizier CRD", func() error {
-		// Delete existing CRD, if any.
-		_ = vzClient.PxV1alpha1().Viziers(namespace).Delete(context.Background(), "pixie", metav1.DeleteOptions{})
+		// Delete existing Vizier CR, if any, and wait for prior Vizier teardown before recreating.
+		var coreClient kubernetes.Interface
+		if clientset != nil {
+			coreClient = clientset
+		}
+		var vizierClient versioned.Interface
+		if vzClient != nil {
+			vizierClient = vzClient
+		}
+		deleteCtx, cancel := context.WithTimeout(context.Background(), vizierDeleteWaitTimeout)
+		defer cancel()
+		err := deleteExistingVizierAndWait(deleteCtx, coreClient, vizierClient, namespace, vizierDeletePollInterval)
+		if err != nil {
+			log.WithError(err).Warn("Timed out waiting for previous Vizier teardown; continuing deploy")
+		}
 
 		return retryDeploy(clientset, kubeConfig, yamlMap["vizier_crd"])
 	})
@@ -704,6 +722,82 @@ func initiateUpdate(ctx context.Context, conn *grpc.ClientConn, clusterID uuid.U
 		return errors.New("failed to start install process")
 	}
 	return nil
+}
+
+func hasPriorVizierResources(ctx context.Context, clientset kubernetes.Interface, namespace string) bool {
+	if clientset == nil {
+		return false
+	}
+	opts := metav1.ListOptions{LabelSelector: vizierResourceLabel}
+	if pods, err := clientset.CoreV1().Pods(namespace).List(ctx, opts); err == nil && len(pods.Items) > 0 {
+		return true
+	}
+	if secrets, err := clientset.CoreV1().Secrets(namespace).List(ctx, opts); err == nil && len(secrets.Items) > 0 {
+		return true
+	}
+	configMaps, err := clientset.CoreV1().ConfigMaps(namespace).List(ctx, opts)
+	if err == nil && len(configMaps.Items) > 0 {
+		return true
+	}
+	return false
+}
+
+func deleteExistingVizierAndWait(
+	ctx context.Context,
+	clientset kubernetes.Interface,
+	vzClient versioned.Interface,
+	namespace string,
+	pollInterval time.Duration,
+) error {
+	if vzClient == nil {
+		return nil
+	}
+
+	crDeleted := false
+	err := vzClient.PxV1alpha1().Viziers(namespace).Delete(ctx, vizierCRName, metav1.DeleteOptions{})
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			// The Vizier CRD may not be installed on the cluster yet.
+			log.WithError(err).Debug("Skipping wait for prior Vizier deletion")
+			return nil
+		}
+		crDeleted = true
+	}
+
+	isGone := func() bool {
+		if !crDeleted {
+			_, getErr := vzClient.PxV1alpha1().Viziers(namespace).Get(ctx, vizierCRName, metav1.GetOptions{})
+			if getErr == nil {
+				return false
+			}
+			if !k8serrors.IsNotFound(getErr) {
+				return false
+			}
+			crDeleted = true
+		}
+		return !hasPriorVizierResources(ctx, clientset, namespace)
+	}
+
+	if isGone() {
+		return nil
+	}
+
+	if pollInterval <= 0 {
+		pollInterval = vizierDeletePollInterval
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if isGone() {
+				return nil
+			}
+		}
+	}
 }
 
 func retryDeploy(clientset *kubernetes.Clientset, config *rest.Config, yamlContents string) error {
