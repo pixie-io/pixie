@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//bazel:pl_build_system.bzl", "pl_go_test")
 
 go_library(
     name = "cmd",
@@ -86,5 +87,23 @@ go_library(
         "@org_golang_google_grpc//:grpc",
         "@org_golang_x_exp//slices",
         "@org_golang_x_term//:term",
+    ],
+)
+
+pl_go_test(
+    name = "cmd_test",
+    srcs = ["deploy_test.go"],
+    embed = [":cmd"],
+    deps = [
+        "//src/operator/apis/px.dev/v1alpha1",
+        "//src/operator/client/versioned/fake",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@io_k8s_api//core/v1:core",
+        "@io_k8s_apimachinery//pkg/api/errors",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/runtime",
+        "@io_k8s_client_go//kubernetes/fake",
+        "@io_k8s_client_go//testing",
     ],
 )
