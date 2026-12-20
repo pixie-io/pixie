@@ -456,5 +456,262 @@ TEST_F(AgentMetadataStateTest, cidr_test) {
   EXPECT_EQ(svc_cidr, md_svc_cidr.value());
 }
 
+TEST_F(AgentMetadataStateTest, container_stopped_drains_active_upids) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  const auto proc_path = testing::BazelRunfilePath("src/shared/metadata/testdata/proc");
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, proc_path.string());
+  system::ProcParser proc_parser;
+
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>> events;
+  FakePIDData md_reader;
+  ASSERT_OK(ProcessPIDUpdates(1000, proc_parser, &metadata_state_, &md_reader, &events));
+
+  std::unique_ptr<PIDStatusEvent> event;
+  while (events.try_dequeue(event)) {
+  }
+  ASSERT_EQ(2U, metadata_state_.upids().size());
+
+  auto stop_update = std::make_unique<ResourceUpdate>();
+  ASSERT_TRUE(google::protobuf::TextFormat::MergeFromString(R"(
+    container_update {
+      name: "container_name1"
+      cid: "container_id1"
+      start_timestamp_ns: 1001
+      stop_timestamp_ns: 2500
+      container_state: CONTAINER_STATE_TERMINATED
+      container_type: CONTAINER_TYPE_DOCKER
+    }
+  )",
+                                                            stop_update.get()));
+  updates.enqueue(std::move(stop_update));
+  ASSERT_OK(ApplyK8sUpdates(2500 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  ASSERT_OK(ProcessPIDUpdates(2600, proc_parser, &metadata_state_, &md_reader, &events));
+
+  const auto* cinfo = metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1");
+  ASSERT_NE(nullptr, cinfo);
+  EXPECT_TRUE(cinfo->active_upids().empty());
+  EXPECT_TRUE(metadata_state_.upids().empty());
+  EXPECT_EQ(2U, metadata_state_.NumStoppedPIDs());
+
+  const UPID upid1(kASID, 100, 1000);
+  const UPID upid2(kASID, 200, 2000);
+  ASSERT_NE(nullptr, metadata_state_.GetPIDByUPID(upid1));
+  ASSERT_NE(nullptr, metadata_state_.GetPIDByUPID(upid2));
+  EXPECT_EQ(2500, metadata_state_.GetPIDByUPID(upid1)->stop_time_ns());
+  EXPECT_EQ(2500, metadata_state_.GetPIDByUPID(upid2)->stop_time_ns());
+
+  std::vector<PIDTerminatedEvent> pids_terminated;
+  while (events.try_dequeue(event)) {
+    ASSERT_EQ(PIDStatusEventType::kTerminated, event->type);
+    pids_terminated.emplace_back(*static_cast<PIDTerminatedEvent*>(event.get()));
+  }
+  EXPECT_THAT(pids_terminated, UnorderedElementsAre(PIDTerminatedEvent{upid1, 2500},
+                                                    PIDTerminatedEvent{upid2, 2500}));
+
+  ASSERT_OK(DeleteMetadataForDeadObjects(&metadata_state_, /*retention_time*/ 10));
+  EXPECT_TRUE(metadata_state_.pids_by_upid().empty());
+}
+
+TEST_F(AgentMetadataStateTest, pod_stopped_drains_container_active_upids) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  const auto proc_path = testing::BazelRunfilePath("src/shared/metadata/testdata/proc");
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, proc_path.string());
+  system::ProcParser proc_parser;
+
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>> events;
+  FakePIDData md_reader;
+  ASSERT_OK(ProcessPIDUpdates(1000, proc_parser, &metadata_state_, &md_reader, &events));
+
+  std::unique_ptr<PIDStatusEvent> event;
+  while (events.try_dequeue(event)) {
+  }
+  ASSERT_EQ(2U, metadata_state_.upids().size());
+
+  auto pod_stop_update = std::make_unique<ResourceUpdate>();
+  ASSERT_TRUE(google::protobuf::TextFormat::MergeFromString(R"(
+    pod_update {
+      name: "pod1"
+      namespace: "pl"
+      uid: "pod_id1"
+      start_timestamp_ns: 1000
+      stop_timestamp_ns: 3000
+      container_ids: "container_id1"
+      qos_class: QOS_CLASS_BURSTABLE
+      phase: TERMINATED
+    }
+  )",
+                                                            pod_stop_update.get()));
+  updates.enqueue(std::move(pod_stop_update));
+  ASSERT_OK(ApplyK8sUpdates(3000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  ASSERT_OK(ProcessPIDUpdates(3100, proc_parser, &metadata_state_, &md_reader, &events));
+
+  const auto* cinfo = metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1");
+  ASSERT_NE(nullptr, cinfo);
+  EXPECT_EQ(3000, cinfo->stop_time_ns());
+  EXPECT_TRUE(cinfo->active_upids().empty());
+  EXPECT_TRUE(metadata_state_.upids().empty());
+
+  const UPID upid1(kASID, 100, 1000);
+  const UPID upid2(kASID, 200, 2000);
+  ASSERT_NE(nullptr, metadata_state_.GetPIDByUPID(upid1));
+  ASSERT_NE(nullptr, metadata_state_.GetPIDByUPID(upid2));
+  EXPECT_EQ(3000, metadata_state_.GetPIDByUPID(upid1)->stop_time_ns());
+  EXPECT_EQ(3000, metadata_state_.GetPIDByUPID(upid2)->stop_time_ns());
+
+  std::vector<PIDTerminatedEvent> pids_terminated;
+  while (events.try_dequeue(event)) {
+    ASSERT_EQ(PIDStatusEventType::kTerminated, event->type);
+    pids_terminated.emplace_back(*static_cast<PIDTerminatedEvent*>(event.get()));
+  }
+  EXPECT_THAT(pids_terminated, UnorderedElementsAre(PIDTerminatedEvent{upid1, 3000},
+                                                    PIDTerminatedEvent{upid2, 3000}));
+}
+
+TEST_F(AgentMetadataStateTest, missing_pod_info_drains_container_active_upids) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  const auto proc_path = testing::BazelRunfilePath("src/shared/metadata/testdata/proc");
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, proc_path.string());
+  system::ProcParser proc_parser;
+
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>> events;
+  FakePIDData md_reader;
+  ASSERT_OK(ProcessPIDUpdates(1000, proc_parser, &metadata_state_, &md_reader, &events));
+
+  std::unique_ptr<PIDStatusEvent> event;
+  while (events.try_dequeue(event)) {
+  }
+  ASSERT_EQ(2U, metadata_state_.upids().size());
+
+  // Stop and expire PodInfo while ContainerInfo still has stop_time_ns == 0 and pod_id ==
+  // "pod_id1".
+  K8sMetadataState::PodUpdate pod_stop;
+  ASSERT_TRUE(google::protobuf::TextFormat::MergeFromString(R"(
+    name: "pod1"
+    namespace: "pl"
+    uid: "pod_id1"
+    start_timestamp_ns: 1000
+    stop_timestamp_ns: 2000
+    container_ids: "container_id1"
+    qos_class: QOS_CLASS_BURSTABLE
+    phase: TERMINATED
+  )",
+                                                            &pod_stop));
+  ASSERT_OK(metadata_state_.k8s_metadata_state()->HandlePodUpdate(pod_stop));
+  ASSERT_OK(metadata_state_.k8s_metadata_state()->CleanupExpiredMetadata(/*now*/ 2100,
+                                                                         /*retention_time_ns*/ 10));
+  ASSERT_EQ(nullptr, metadata_state_.k8s_metadata_state()->PodInfoByID("pod_id1"));
+  ASSERT_NE(nullptr, metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1"));
+
+  ASSERT_OK(ProcessPIDUpdates(3500, proc_parser, &metadata_state_, &md_reader, &events));
+
+  const auto* cinfo = metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1");
+  ASSERT_NE(nullptr, cinfo);
+  EXPECT_EQ(3500, cinfo->stop_time_ns());
+  EXPECT_TRUE(cinfo->active_upids().empty());
+  EXPECT_TRUE(metadata_state_.upids().empty());
+
+  const UPID upid1(kASID, 100, 1000);
+  const UPID upid2(kASID, 200, 2000);
+  ASSERT_NE(nullptr, metadata_state_.GetPIDByUPID(upid1));
+  ASSERT_NE(nullptr, metadata_state_.GetPIDByUPID(upid2));
+  EXPECT_EQ(3500, metadata_state_.GetPIDByUPID(upid1)->stop_time_ns());
+  EXPECT_EQ(3500, metadata_state_.GetPIDByUPID(upid2)->stop_time_ns());
+
+  std::vector<PIDTerminatedEvent> pids_terminated;
+  while (events.try_dequeue(event)) {
+    ASSERT_EQ(PIDStatusEventType::kTerminated, event->type);
+    pids_terminated.emplace_back(*static_cast<PIDTerminatedEvent*>(event.get()));
+  }
+  EXPECT_THAT(pids_terminated, UnorderedElementsAre(PIDTerminatedEvent{upid1, 3500},
+                                                    PIDTerminatedEvent{upid2, 3500}));
+}
+
+TEST_F(AgentMetadataStateTest, cgroup_not_found_emits_pid_terminated_events) {
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<ResourceUpdate>> updates;
+  GenerateTestUpdateEvents(&updates);
+  ASSERT_OK(ApplyK8sUpdates(2000 /*ts*/, &metadata_state_, &md_filter_, &updates));
+
+  const auto proc_path = testing::BazelRunfilePath("src/shared/metadata/testdata/proc");
+  PX_SET_FOR_SCOPE(FLAGS_proc_path, proc_path.string());
+  system::ProcParser proc_parser;
+
+  moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>> events;
+  FakePIDData initial_reader;
+  ASSERT_OK(ProcessPIDUpdates(1000, proc_parser, &metadata_state_, &initial_reader, &events));
+
+  std::unique_ptr<PIDStatusEvent> event;
+  while (events.try_dequeue(event)) {
+  }
+  ASSERT_EQ(2U, metadata_state_.upids().size());
+
+  MockCGroupMetadataReader missing_reader;
+  EXPECT_CALL(missing_reader, ReadPIDs(_, _, _, _, _))
+      .WillOnce(Return(error::NotFound("cgroup gone")));
+
+  ASSERT_OK(ProcessPIDUpdates(4000, proc_parser, &metadata_state_, &missing_reader, &events));
+
+  const auto* cinfo = metadata_state_.k8s_metadata_state()->ContainerInfoByID("container_id1");
+  ASSERT_NE(nullptr, cinfo);
+  EXPECT_EQ(4000, cinfo->stop_time_ns());
+  EXPECT_TRUE(cinfo->active_upids().empty());
+  EXPECT_TRUE(metadata_state_.upids().empty());
+
+  const UPID upid1(kASID, 100, 1000);
+  const UPID upid2(kASID, 200, 2000);
+  std::vector<PIDTerminatedEvent> pids_terminated;
+  while (events.try_dequeue(event)) {
+    ASSERT_EQ(PIDStatusEventType::kTerminated, event->type);
+    pids_terminated.emplace_back(*static_cast<PIDTerminatedEvent*>(event.get()));
+  }
+  EXPECT_THAT(pids_terminated, UnorderedElementsAre(PIDTerminatedEvent{upid1, 4000},
+                                                    PIDTerminatedEvent{upid2, 4000}));
+}
+
+TEST_F(AgentMetadataStateTest, dead_pid_retention_flags_and_cap) {
+  {
+    PX_SET_FOR_SCOPE(FLAGS_mds_dead_pid_retention_time_s, 3600);
+    EXPECT_EQ(3600LL * 1'000'000'000LL, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS));
+    EXPECT_EQ(500LL, DeadPIDRetentionTimeNS(500LL));
+  }
+  {
+    PX_SET_FOR_SCOPE(FLAGS_mds_dead_pid_retention_time_s, 0);
+    EXPECT_EQ(0, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS));
+  }
+
+  PX_SET_FOR_SCOPE(FLAGS_mds_max_dead_pids, 1);
+  PX_SET_FOR_SCOPE(FLAGS_mds_dead_pid_retention_time_s, 86400);
+
+  const int64_t now = metadata_state_.current_time();
+  const UPID active_upid(kASID, 10, 100);
+  const UPID old_stopped_upid(kASID, 11, 200);
+  const UPID new_stopped_upid(kASID, 12, 300);
+
+  metadata_state_.AddUPID(active_upid, std::make_unique<PIDInfo>(active_upid, "/a", "a", "c0"));
+  metadata_state_.AddUPID(old_stopped_upid,
+                          std::make_unique<PIDInfo>(old_stopped_upid, "/b", "b", "c0"));
+  metadata_state_.AddUPID(new_stopped_upid,
+                          std::make_unique<PIDInfo>(new_stopped_upid, "/c", "c", "c0"));
+
+  metadata_state_.MarkUPIDAsStopped(old_stopped_upid, now - 20);
+  metadata_state_.MarkUPIDAsStopped(new_stopped_upid, now - 10);
+
+  ASSERT_OK(DeleteMetadataForDeadObjects(&metadata_state_, kMinObjectRetentionAfterDeathNS));
+  EXPECT_NE(nullptr, metadata_state_.GetPIDByUPID(active_upid));
+  EXPECT_EQ(nullptr, metadata_state_.GetPIDByUPID(old_stopped_upid));
+  EXPECT_NE(nullptr, metadata_state_.GetPIDByUPID(new_stopped_upid));
+  EXPECT_EQ(1U, metadata_state_.NumStoppedPIDs());
+}
+
 }  // namespace md
 }  // namespace px

@@ -16,6 +16,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -23,20 +25,26 @@
 #include <absl/base/internal/spinlock.h>
 #include "src/shared/metadata/state_manager.h"
 
+DEFINE_int64(mds_dead_pid_retention_time_s,
+             gflags::Int64FromEnv("PL_MDS_DEAD_PID_RETENTION_TIME_S", 3600),
+             "Retention time in seconds for terminated PID metadata.");
+DEFINE_uint64(mds_max_dead_pids, gflags::Uint64FromEnv("PL_MDS_MAX_DEAD_PIDS", 65536),
+              "Maximum number of terminated PID metadata entries to retain (0 disables cap).");
+
 namespace px {
 namespace md {
 
-/**
- * kEpochsBetweenObjectDeletion is the interval between when we check if old objects should be
- * removed and are no longer queryable by the metadata.
- */
-constexpr uint64_t kEpochsBetweenObjectDeletion = 100;
-
-/**
- * kMinObjectRetentionAfterDeathNS is the time in nanoseconds that the object is retained after
- * being deleted.
- */
-constexpr uint64_t kMinObjectRetentionAfterDeathNS = 24ULL * 3600ULL * 1'000'000'000ULL;
+int64_t DeadPIDRetentionTimeNS(int64_t object_retention_ns) {
+  if (FLAGS_mds_dead_pid_retention_time_s <= 0) {
+    return 0;
+  }
+  constexpr int64_t kNanosPerSecond = 1'000'000'000LL;
+  const int64_t flag_retention_ns =
+      (FLAGS_mds_dead_pid_retention_time_s > std::numeric_limits<int64_t>::max() / kNanosPerSecond)
+          ? std::numeric_limits<int64_t>::max()
+          : FLAGS_mds_dead_pid_retention_time_s * kNanosPerSecond;
+  return std::min(object_retention_ns, flag_retention_ns);
+}
 
 std::shared_ptr<const AgentMetadataState>
 AgentMetadataStateManagerImpl::CurrentAgentMetadataState() {
@@ -109,6 +117,10 @@ Status AgentMetadataStateManagerImpl::PerformMetadataStateUpdate() {
   if (epoch_id % kEpochsBetweenObjectDeletion == 0) {
     PX_RETURN_IF_ERROR(
         DeleteMetadataForDeadObjects(shadow_state.get(), kMinObjectRetentionAfterDeathNS));
+  } else if (FLAGS_mds_max_dead_pids > 0 &&
+             shadow_state->NumStoppedPIDs() > FLAGS_mds_max_dead_pids) {
+    shadow_state->CleanupExpiredPIDs(ts, DeadPIDRetentionTimeNS(kMinObjectRetentionAfterDeathNS),
+                                     static_cast<size_t>(FLAGS_mds_max_dead_pids));
   }
 
   // Increment epoch and update ts.
@@ -176,6 +188,18 @@ StatusOr<UPID> InitUPID(const system::ProcParser& proc_parser, uint32_t asid, ui
   return UPID(asid, pid, pid_start_time);
 }
 
+void StopContainerActiveUPIDs(
+    ContainerInfo* cinfo, int64_t stop_ts, AgentMetadataState* md,
+    moodycamel::BlockingConcurrentQueue<std::unique_ptr<PIDStatusEvent>>* pid_updates) {
+  for (const auto& upid : cinfo->active_upids()) {
+    md->MarkUPIDAsStopped(upid, stop_ts);
+    if (pid_updates != nullptr) {
+      pid_updates->enqueue(std::make_unique<PIDTerminatedEvent>(upid, stop_ts));
+    }
+  }
+  cinfo->mutable_active_upids()->clear();
+}
+
 }  // namespace
 
 void ProcessContainerPIDUpdates(
@@ -239,6 +263,9 @@ Status ProcessPIDUpdates(
 
   for (const auto& [cid, cinfo] : k8s_md_state->containers_by_id()) {
     if (cinfo->stop_time_ns() != 0) {
+      if (!cinfo->active_upids().empty()) {
+        StopContainerActiveUPIDs(cinfo.get(), cinfo->stop_time_ns(), md, pid_updates);
+      }
       // Ignore dead containers.
       // TODO(zasgar): Come up with a cleaner way of doing this. Probably by using active/inactive
       // containers.
@@ -259,11 +286,19 @@ Status ProcessPIDUpdates(
       continue;
     }
     const PodInfo* pod_info = k8s_md_state->PodInfoByID(pod_id);
+    if (pod_info == nullptr) {
+      VLOG(1) << absl::Substitute("Found a container with missing pod [cid=$0, pod_id=$1]", cid,
+                                  pod_id);
+      cinfo->set_stop_time_ns(ts);
+      StopContainerActiveUPIDs(cinfo.get(), ts, md, pid_updates);
+      continue;
+    }
 
     if (pod_info->stop_time_ns() != 0) {
       VLOG(1) << absl::Substitute("Found a running container in a deleted pod [cid=$0, pod_id=$1]",
                                   cid, pod_id);
       cinfo->set_stop_time_ns(pod_info->stop_time_ns());
+      StopContainerActiveUPIDs(cinfo.get(), pod_info->stop_time_ns(), md, pid_updates);
       continue;
     }
 
@@ -282,10 +317,7 @@ Status ProcessPIDUpdates(
       // required to avoid repeatedly printing out the warning message above.
       if (error::IsNotFound(s)) {
         cinfo->set_stop_time_ns(ts);
-        for (const auto& upid : cinfo->active_upids()) {
-          md->MarkUPIDAsStopped(upid, ts);
-        }
-        cinfo->mutable_active_upids()->clear();
+        StopContainerActiveUPIDs(cinfo.get(), ts, md, pid_updates);
       }
       continue;
     }
@@ -298,8 +330,10 @@ Status ProcessPIDUpdates(
 }
 
 Status DeleteMetadataForDeadObjects(AgentMetadataState* state, int64_t retention_time) {
-  PX_RETURN_IF_ERROR(
-      state->k8s_metadata_state()->CleanupExpiredMetadata(state->current_time(), retention_time));
+  const int64_t now = state->current_time();
+  PX_RETURN_IF_ERROR(state->k8s_metadata_state()->CleanupExpiredMetadata(now, retention_time));
+  state->CleanupExpiredPIDs(now, DeadPIDRetentionTimeNS(retention_time),
+                            static_cast<size_t>(FLAGS_mds_max_dead_pids));
   return Status::OK();
 }
 

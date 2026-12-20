@@ -16,9 +16,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <absl/container/flat_hash_set.h>
 
@@ -472,6 +475,10 @@ bool IsExpired(const T& obj, int64_t retention_time, int64_t now) {
     // Stop time of zero means it has not stopped yet.
     return false;
   }
+  if (retention_time > 0 &&
+      obj.stop_time_ns() > std::numeric_limits<int64_t>::max() - retention_time) {
+    return false;
+  }
 
   int64_t expiry_time = obj.stop_time_ns() + retention_time;
   return now > expiry_time;
@@ -565,6 +572,46 @@ Status K8sMetadataState::CleanupExpiredMetadata(int64_t now, int64_t retention_t
   }
 
   return Status::OK();
+}
+
+void AgentMetadataState::CleanupExpiredPIDs(int64_t now, int64_t retention_time_ns,
+                                            size_t max_stopped_pids) {
+  for (auto iter = pids_by_upid_.begin(); iter != pids_by_upid_.end();) {
+    const UPID& upid = iter->first;
+    const auto& pid_info = iter->second;
+    if (upids_.contains(upid) ||
+        (pid_info != nullptr && !IsExpired(*pid_info, retention_time_ns, now))) {
+      ++iter;
+      continue;
+    }
+    pids_by_upid_.erase(iter++);
+  }
+
+  if (max_stopped_pids > 0 && NumStoppedPIDs() > max_stopped_pids) {
+    std::vector<std::pair<int64_t, UPID>> stopped_pids;
+    stopped_pids.reserve(NumStoppedPIDs());
+    for (const auto& [upid, pid_info] : pids_by_upid_) {
+      if (!upids_.contains(upid)) {
+        const int64_t stop_ts = (pid_info != nullptr) ? pid_info->stop_time_ns() : 0;
+        stopped_pids.emplace_back(stop_ts, upid);
+      }
+    }
+    if (stopped_pids.size() > max_stopped_pids) {
+      const size_t num_to_evict = stopped_pids.size() - max_stopped_pids;
+      auto cmp = [](const std::pair<int64_t, UPID>& a, const std::pair<int64_t, UPID>& b) {
+        if (a.first != b.first) {
+          return a.first < b.first;
+        }
+        return a.second.value() < b.second.value();
+      };
+      std::nth_element(stopped_pids.begin(),
+                       stopped_pids.begin() + static_cast<std::ptrdiff_t>(num_to_evict),
+                       stopped_pids.end(), cmp);
+      for (size_t i = 0; i < num_to_evict; ++i) {
+        pids_by_upid_.erase(stopped_pids[i].second);
+      }
+    }
+  }
 }
 
 std::shared_ptr<AgentMetadataState> AgentMetadataState::CloneToShared() const {
