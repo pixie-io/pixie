@@ -39,6 +39,7 @@ class CachingSymbolizer : public Symbolizer {
 
   void DeleteUPID(const struct upid_t& upid) override;
   void IterationPreTick() override;
+  void IterationPostTick() override;
   size_t PerformEvictions();
 
   int64_t stat_accesses() const { return stat_accesses_; }

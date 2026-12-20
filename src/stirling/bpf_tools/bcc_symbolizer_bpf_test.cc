@@ -74,6 +74,45 @@ TEST(BCCSymbolizer, ModuleName) {
   }
 }
 
+TEST(BCCSymbolizer, ReleaseSymCachesAndReload) {
+  std::string_view kKernelSymbolName = "cpu_detect";
+  ASSERT_OK_AND_ASSIGN(uint64_t kernel_sym_addr, GetKernelSymAddr(kKernelSymbolName));
+
+  BCCSymbolizer symbolizer;
+  const pid_t pid = getpid();
+
+  EXPECT_EQ(symbolizer.num_sym_caches(), 0U);
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(pid, kFooAddr), "test::Foo()");
+  EXPECT_EQ(symbolizer.num_sym_caches(), 1U);
+
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(BCCSymbolizer::kKernelPID, kernel_sym_addr),
+            kKernelSymbolName);
+  EXPECT_EQ(symbolizer.num_sym_caches(), 2U);
+
+  symbolizer.ReleasePIDSymCache(static_cast<uint32_t>(BCCSymbolizer::kKernelPID));
+  EXPECT_EQ(symbolizer.num_sym_caches(), 1U);
+
+  // Reload kernel symcache as well so ReleaseAllSymCaches() frees both user and kernel caches.
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(BCCSymbolizer::kKernelPID, kernel_sym_addr),
+            kKernelSymbolName);
+  EXPECT_EQ(symbolizer.num_sym_caches(), 2U);
+
+  EXPECT_EQ(symbolizer.ReleaseAllSymCaches(), 2U);
+  EXPECT_EQ(symbolizer.num_sym_caches(), 0U);
+  EXPECT_EQ(symbolizer.ReleaseAllSymCaches(), 0U);
+
+  // Subsequent user and kernel lookups lazily reload the symbol caches and resolve identically.
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(pid, kFooAddr), "test::Foo()");
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(pid, kBarAddr), "test::Bar()");
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(pid, 123), "0x000000000000007b");
+  EXPECT_EQ(symbolizer.SymbolOrAddrIfUnknown(BCCSymbolizer::kKernelPID, kernel_sym_addr),
+            kKernelSymbolName);
+  EXPECT_EQ(symbolizer.num_sym_caches(), 2U);
+
+  // Leave the reloaded cache live on scope exit so ~BCCSymbolizer() teardown is exercised under
+  // LeakSanitizer.
+}
+
 }  // namespace bpf_tools
 }  // namespace stirling
 }  // namespace px

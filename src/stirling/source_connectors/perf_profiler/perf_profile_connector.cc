@@ -33,6 +33,14 @@ OBJ_STRVIEW(profiler_bcc_script, profiler);
 DEFINE_string(stirling_profiler_symbolizer, "bcc",
               "Choice of which symbolizer to use. Options: bcc, elf");
 DEFINE_bool(stirling_profiler_cache_symbols, true, "Whether to cache symbols");
+DEFINE_bool(stirling_profiler_release_user_symcaches_after_iter,
+            gflags::BoolFromEnv("PL_STIRLING_PROFILER_RELEASE_USER_SYMCACHES_AFTER_ITER", true),
+            "Release transient per-PID BCC ELF symbol tables after each profiler aggregation "
+            "sweep when symbol caching is enabled.");
+DEFINE_bool(stirling_profiler_release_kernel_symcache_after_iter,
+            gflags::BoolFromEnv("PL_STIRLING_PROFILER_RELEASE_KERNEL_SYMCACHE_AFTER_ITER", true),
+            "Release the transient BCC kernel symbol table after each profiler aggregation "
+            "sweep when symbol caching is enabled.");
 DEFINE_uint32(stirling_profiler_log_period_minutes, 10,
               "Number of minutes between profiler stats log printouts.");
 DEFINE_uint32(stirling_profiler_table_update_period_seconds,
@@ -288,6 +296,15 @@ PerfProfileConnector::StackTraceHisto PerfProfileConnector::AggregateStackTraces
     // ... count_and_id.id = id;
     // ... count_and_id.count += count;
     // alternate impl. is a map from "stack-trace-id" => "count & symbolic-stack-trace"
+  }
+
+  if (FLAGS_stirling_profiler_cache_symbols) {
+    if (FLAGS_stirling_profiler_release_user_symcaches_after_iter) {
+      u_symbolizer_->IterationPostTick();
+    }
+    if (FLAGS_stirling_profiler_release_kernel_symcache_after_iter) {
+      k_symbolizer_->IterationPostTick();
+    }
   }
 
   // Clear any kernel stack-ids, that were potentially not already cleared,

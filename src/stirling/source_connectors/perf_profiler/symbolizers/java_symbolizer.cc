@@ -17,6 +17,7 @@
  */
 
 #include <string>
+#include <utility>
 
 #include <absl/functional/bind_front.h>
 #include <prometheus/counter.h>
@@ -253,6 +254,8 @@ void JavaSymbolizer::IterationPreTick() {
   num_attaches_remaining_this_iteration_ = FLAGS_number_attach_attempts_per_iteration;
   monitor_.ResetJavaProcessAttachTrackers();
 }
+
+void JavaSymbolizer::IterationPostTick() { native_symbolizer_->IterationPostTick(); }
 
 void JavaSymbolizer::DeleteUPID(const struct upid_t& upid) {
   auto iter = symbolization_contexts_.find(upid);

@@ -72,6 +72,7 @@ class JavaSymbolizer : public Symbolizer {
 
   profiler::SymbolizerFn GetSymbolizerFn(const struct upid_t& upid) override;
   void IterationPreTick() override;
+  void IterationPostTick() override;
   void DeleteUPID(const struct upid_t& upid) override;
   bool Uncacheable(const struct upid_t& upid) override;
 

@@ -24,11 +24,24 @@
 #include "src/stirling/bpf_tools/bcc_symbolizer.h"
 #include "src/stirling/source_connectors/perf_profiler/symbolizers/bcc_symbolizer.h"
 
+#ifdef TCMALLOC
+#include <gperftools/malloc_extension.h>
+#endif
+
 namespace px {
 namespace stirling {
 
 StatusOr<std::unique_ptr<Symbolizer>> BCCSymbolizer::Create() {
   return std::unique_ptr<Symbolizer>(new BCCSymbolizer());
+}
+
+void BCCSymbolizer::IterationPostTick() {
+  const size_t released = bcc_symbolizer_.ReleaseAllSymCaches();
+  if (released > 0) {
+#ifdef TCMALLOC
+    MallocExtension::instance()->ReleaseFreeMemory();
+#endif
+  }
 }
 
 void BCCSymbolizer::DeleteUPID(const struct upid_t& upid) {

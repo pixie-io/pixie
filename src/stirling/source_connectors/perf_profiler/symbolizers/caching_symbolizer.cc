@@ -39,6 +39,8 @@ StatusOr<std::unique_ptr<Symbolizer>> CachingSymbolizer::Create(
 
 void CachingSymbolizer::IterationPreTick() { symbolizer_->IterationPreTick(); }
 
+void CachingSymbolizer::IterationPostTick() { symbolizer_->IterationPostTick(); }
+
 profiler::SymbolizerFn CachingSymbolizer::GetSymbolizerFn(const struct upid_t& upid) {
   if (symbolizer_->Uncacheable(upid)) {
     // NB: the normal cache eviction process will eventually zero out the memory used

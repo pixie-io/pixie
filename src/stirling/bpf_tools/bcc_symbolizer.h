@@ -30,6 +30,8 @@
 
 #include <string>
 
+#include "src/common/base/mixins.h"
+
 namespace px {
 namespace stirling {
 namespace bpf_tools {
@@ -37,9 +39,10 @@ namespace bpf_tools {
 /**
  * A wrapper around the symbolization library functions provided by BCC.
  */
-class BCCSymbolizer {
+class BCCSymbolizer : public NotCopyMoveable {
  public:
   BCCSymbolizer();
+  ~BCCSymbolizer();
 
   /**
    * PID used to denote a kernel-space address.
@@ -56,6 +59,14 @@ class BCCSymbolizer {
    * If the PID is accessed again, the required data will be loaded again.
    */
   void ReleasePIDSymCache(uint32_t pid);
+
+  /**
+   * Release all cached per-PID BCC symbol tables and return the number of freed caches.
+   * Any PID accessed again afterwards will lazily reload its symbol table on demand.
+   */
+  size_t ReleaseAllSymCaches();
+
+  size_t num_sym_caches() const { return bcc_symbol_caches_by_pid_.size(); }
 
  private:
   /**
