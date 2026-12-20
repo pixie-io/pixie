@@ -214,9 +214,9 @@ export const AuthCallbackPage: React.FC = React.memo(() => {
 
   const handleHTTPError = React.useCallback((err: AxiosError) => {
     if (err.code === '401' || err.code === '403' || err.code === '404') {
-      setErr('auth', err.response.data);
+      setErr('auth', err.response.data as string);
     } else {
-      setErr('internal', err.response.data);
+      setErr('internal', err.response.data as string);
     }
   }, [setErr]);
 

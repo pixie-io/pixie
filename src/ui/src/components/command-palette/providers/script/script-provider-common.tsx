@@ -34,7 +34,7 @@ export function quoteIfNeeded(input: string): string {
   // If the input is already quoted, assume it doesn't need to be wrapped again.
   // Technically, the string `"foo"bar"` would be illegal but still pass here, but we aren't doing that.
   if (input.startsWith('"') && input.endsWith('"') && input.length >= 2) return input;
-  return needQuoteRe.test(input) ? `"${input.replace(/"/g, '\\"')}"` : input;
+  return needQuoteRe.test(input) ? `"${input.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : input;
 }
 
 const useStyles = makeStyles((theme: Theme) => createStyles({

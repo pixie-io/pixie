@@ -280,6 +280,8 @@ module.exports = (env, argv) => {
     PL_OIDC_SOCIAL_CONFIG_SIGNUP: oidcSocialConfigSignup,
   } = yamls.oauth.data;
 
+  // Dev-server-only DefinePlugin: only intentionally public browser configuration
+  // values are embedded here (no client secrets, SDK keys, or TLS private keys).
   webpackConfig.plugins.unshift(
     new webpack.DefinePlugin({
       __CONTACT_ENABLED__: JSON.parse(yamls.contact.data.CONTACT_ENABLED),
