@@ -879,5 +879,42 @@ INSTANTIATE_TEST_SUITE_P(
         UpdateStateParam{kProtocolMux, kRoleClient, ConnTracker::State::kCollecting},
         UpdateStateParam{kProtocolMux, kRoleServer, ConnTracker::State::kTransferring}));
 
+TEST_F(ConnTrackerTest, HTTPConnCloseBeforeSetProtocol) {
+  constexpr std::string_view kHTTP10Req =
+      "GET /cgi-bin/status HTTP/1.0\r\n"
+      "Host: localhost\r\n"
+      "\r\n";
+  constexpr std::string_view kHTTP10Resp =
+      "HTTP/1.0 200 OK\r\n"
+      "Content-Type: text/plain\r\n"
+      "\r\n"
+      "hello-short-lived\n";
+
+  struct socket_control_event_t conn = event_gen_.InitConn(kRoleServer);
+  std::unique_ptr<SocketDataEvent> req =
+      event_gen_.InitRecvEvent<kProtocolHTTP, kRoleServer>(kHTTP10Req);
+  std::unique_ptr<SocketDataEvent> resp =
+      event_gen_.InitSendEvent<kProtocolHTTP, kRoleServer>(kHTTP10Resp);
+  struct socket_control_event_t close_event = event_gen_.InitClose();
+
+  ConnTracker tracker;
+  tracker.AddControlEvent(conn);
+  ASSERT_EQ(tracker.protocol(), kProtocolUnknown);
+
+  // Deliver ConnClose before the first data event identifies the protocol as HTTP.
+  tracker.AddControlEvent(close_event);
+  ASSERT_EQ(tracker.protocol(), kProtocolUnknown);
+
+  tracker.AddDataEvent(std::move(req));
+  tracker.AddDataEvent(std::move(resp));
+  EXPECT_EQ(tracker.protocol(), kProtocolHTTP);
+
+  std::vector<http::Record> records = tracker.ProcessToRecords<http::ProtocolTraits>();
+  ASSERT_EQ(1, records.size());
+  EXPECT_EQ(records[0].req.req_path, "/cgi-bin/status");
+  EXPECT_EQ(records[0].resp.resp_status, 200);
+  EXPECT_EQ(records[0].resp.body, "hello-short-lived\n");
+}
+
 }  // namespace stirling
 }  // namespace px
