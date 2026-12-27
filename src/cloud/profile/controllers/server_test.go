@@ -1950,6 +1950,45 @@ func TestServer_VerifyInvites_Good(t *testing.T) {
 	}, resp)
 }
 
+func TestServer_VerifyInvites_ToleratesInterNodeClockSkew(t *testing.T) {
+	orgID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+
+	ctx := CreateTestContext()
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	uds := mock_controllers.NewMockUserDatastore(ctrl)
+	ods := mock_controllers.NewMockOrgDatastore(ctrl)
+	usds := mock_controllers.NewMockUserSettingsDatastore(ctrl)
+	osds := mock_controllers.NewMockOrgSettingsDatastore(ctrl)
+
+	s := controllers.NewServer(nil, uds, usds, ods, osds)
+
+	inviteSigningKey := "secret_jwt_key"
+	skewedNow := time.Now().Add(2 * time.Second)
+	builder := jwt.NewBuilder().
+		Subject(orgID.String()).
+		IssuedAt(skewedNow).
+		NotBefore(skewedNow).
+		Expiration(skewedNow.Add(7 * 24 * time.Hour))
+	token, err := builder.Build()
+	require.NoError(t, err)
+
+	signedClaims, err := svcutils.SignToken(token, inviteSigningKey)
+	require.NoError(t, err)
+
+	ods.EXPECT().
+		GetInviteSigningKey(orgID).
+		Return(inviteSigningKey, nil)
+
+	resp, err := s.VerifyInviteToken(ctx, &profilepb.InviteToken{SignedClaims: string(signedClaims)})
+	require.NoError(t, err)
+	assert.Equal(t, &profilepb.VerifyInviteTokenResponse{
+		Valid: true,
+		OrgID: utils.ProtoFromUUID(orgID),
+	}, resp)
+}
+
 func TestServer_VerifyInvites_Expired(t *testing.T) {
 	orgID := uuid.FromStringOrNil("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 
@@ -1967,7 +2006,7 @@ func TestServer_VerifyInvites_Expired(t *testing.T) {
 	inviteSigningKey := "secret_jwt_key"
 	builder := jwt.NewBuilder().
 		Subject(orgID.String()).
-		Expiration(time.Now().Add(-1 * time.Minute))
+		Expiration(time.Now().Add(-2 * time.Minute))
 	token, err := builder.Build()
 	require.NoError(t, err)
 

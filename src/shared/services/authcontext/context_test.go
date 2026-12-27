@@ -42,6 +42,28 @@ func TestSessionCtx_UseJWTAuth(t *testing.T) {
 	assert.Equal(t, "test@test.com", ctx.Claims.GetUserClaims().Email)
 }
 
+func TestSessionCtx_UseJWTAuth_ToleratesInterNodeClockSkew(t *testing.T) {
+	skewedNow := time.Now().Add(10 * time.Second)
+	claims := &jwtpb.JWTClaims{
+		Subject:   "kelvin",
+		Audience:  "vizier",
+		IssuedAt:  skewedNow.Unix(),
+		NotBefore: skewedNow.Unix(),
+		ExpiresAt: skewedNow.Add(10 * time.Minute).Unix(),
+		Scopes:    []string{"service"},
+		CustomClaims: &jwtpb.JWTClaims_ServiceClaims{
+			ServiceClaims: &jwtpb.ServiceJWTClaims{ServiceID: "kelvin"},
+		},
+	}
+	signed, err := utils.SignJWTClaims(claims, "signing_key")
+	require.NoError(t, err)
+
+	ctx := authcontext.New()
+	require.NoError(t, ctx.UseJWTAuth("signing_key", signed, "vizier"))
+	assert.True(t, ctx.ValidClaims())
+	assert.Equal(t, "kelvin", ctx.Claims.GetServiceClaims().ServiceID)
+}
+
 func TestSessionCtx_ValidClaims(t *testing.T) {
 	tests := []struct {
 		name          string
