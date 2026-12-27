@@ -53,7 +53,7 @@ jobs:
       pull-requests: write
       contents: write
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
     - name: Check for /perf command
       id: command
       uses: ./.github/actions/comment_command
@@ -94,7 +94,7 @@ jobs:
     needs: pr-perf-eval
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410  # v6.4.1
+    - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
       with:
         script: |
           const experiments = JSON.parse('${{ needs.pr-perf-eval.outputs.experiments }}');
