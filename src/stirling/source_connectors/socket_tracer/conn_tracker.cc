@@ -537,6 +537,20 @@ bool ConnTracker::SetProtocol(traffic_protocol_t protocol, std::string_view reas
                                     magic_enum::enum_name(protocol), reason);
   send_data_.set_protocol(protocol);
   recv_data_.set_protocol(protocol);
+
+  // If a close event arrived before the protocol was identified (e.g. control events drained
+  // ahead of the first data event), propagate conn_closed into the HTTP parser state so
+  // responses without Content-Length or Transfer-Encoding are still terminated.
+  if (protocol_ == traffic_protocol_t::kProtocolHTTP &&
+      (close_info_.timestamp_ns != 0 || send_data_.conn_closed() || recv_data_.conn_closed())) {
+    auto state_ptr = protocol_state<protocols::http::StateWrapper>();
+    if (state_ptr == nullptr) {
+      InitProtocolState<protocols::http::StateWrapper>();
+      state_ptr = protocol_state<protocols::http::StateWrapper>();
+    }
+    state_ptr->global.conn_closed = true;
+  }
+
   return true;
 }
 
