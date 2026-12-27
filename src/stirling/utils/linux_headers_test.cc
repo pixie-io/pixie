@@ -92,6 +92,9 @@ const std::string_view kExpectedConfigContents = R"(#define CONFIG_64BIT 1
 #define CONFIG_THREAD_INFO_IN_TASK 1
 #define CONFIG_HZ 250
 #define CONFIG_OPROFILE_MODULE 1
+#ifndef CONFIG_BASE_SMALL
+#define CONFIG_BASE_SMALL 0
+#endif
 )";
 
 std::string PrepareAutoConf(std::filesystem::path linux_headers_dir) {
@@ -122,6 +125,44 @@ TEST(LinuxHeadersUtils, GenAutoConfGz) {
   int hz;
   ASSERT_OK(GenAutoConf(linux_headers_dir.path(), kConfigFile, &hz));
   ASSERT_OK_AND_EQ(ReadFileToString(autoconf_h_filename), kExpectedConfigContents);
+}
+
+TEST(LinuxHeadersUtils, GenAutoConfPreservesConfigBaseSmall) {
+  TempDir config_dir;
+  std::filesystem::path config_file = config_dir.path() / "config";
+  ASSERT_OK(WriteFileFromString(config_file.string(), "CONFIG_HZ=250\nCONFIG_BASE_SMALL=1\n"));
+
+  TempDir linux_headers_dir;
+  std::string autoconf_h_filename = PrepareAutoConf(linux_headers_dir.path());
+
+  int hz = 0;
+  ASSERT_OK(GenAutoConf(linux_headers_dir.path(), config_file, &hz));
+  EXPECT_EQ(hz, 250);
+  ASSERT_OK_AND_EQ(ReadFileToString(autoconf_h_filename),
+                   "#define CONFIG_HZ 250\n#define CONFIG_BASE_SMALL 1\n");
+}
+
+TEST(LinuxHeadersUtils, GenAutoConfSynthesizesX86FiveLevel) {
+  TempDir config_dir;
+  std::filesystem::path config_file = config_dir.path() / "config";
+  ASSERT_OK(WriteFileFromString(config_file.string(), "CONFIG_HZ=250\nCONFIG_PGTABLE_LEVELS=5\n"));
+
+  TempDir linux_headers_dir;
+  std::string autoconf_h_filename = PrepareAutoConf(linux_headers_dir.path());
+
+  int hz = 0;
+  ASSERT_OK(GenAutoConf(linux_headers_dir.path(), config_file, &hz));
+  EXPECT_EQ(hz, 250);
+  const std::string_view kExpected = R"(#define CONFIG_HZ 250
+#define CONFIG_PGTABLE_LEVELS 5
+#ifndef CONFIG_BASE_SMALL
+#define CONFIG_BASE_SMALL 0
+#endif
+#ifndef CONFIG_X86_5LEVEL
+#define CONFIG_X86_5LEVEL 1
+#endif
+)";
+  ASSERT_OK_AND_EQ(ReadFileToString(autoconf_h_filename), kExpected);
 }
 
 TEST(LinuxHeadersUtils, FindClosestPackagedLinuxHeaders) {
