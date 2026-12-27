@@ -42,6 +42,8 @@ class DataStreamBufferImpl {
   virtual StatusOr<uint64_t> GetTimestamp(size_t pos) const = 0;
   virtual void RemovePrefix(ssize_t n) = 0;
   virtual void Trim() = 0;
+  virtual bool HasOpenGap() const = 0;
+  virtual void CloseGap() = 0;
   virtual size_t size() const = 0;
   virtual size_t capacity() const = 0;
   virtual bool empty() const = 0;
@@ -109,8 +111,21 @@ class DataStreamBuffer {
   /**
    * If the head of the buffer contains any non-valid data (never populated),
    * then remove it until reaching the first data added.
+   *
+   * The gap stays open until data behind it is removed: data that arrives late is still added, as
+   * long as it is not more than `allow_before_gap_size` before the head.
    */
   void Trim() { impl_->Trim(); }
+
+  /**
+   * Whether the head of the buffer is behind a gap that data can still be added to.
+   */
+  bool HasOpenGap() const { return impl_->HasOpenGap(); }
+
+  /**
+   * Ignore data for the gap before the head of the buffer from now on.
+   */
+  void CloseGap() { impl_->CloseGap(); }
 
   /**
    * Current size of the internal buffer. Not all bytes may be populated.

@@ -89,6 +89,10 @@ class LazyContiguousDataStreamBufferImpl : public DataStreamBufferImpl {
 
   void Trim() override {}
 
+  // This implementation ignores all data from before its head.
+  bool HasOpenGap() const override { return false; }
+  void CloseGap() override {}
+
   void ShrinkToFit() override;
 
  private:
