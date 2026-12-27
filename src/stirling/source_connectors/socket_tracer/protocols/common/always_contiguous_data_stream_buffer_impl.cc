@@ -18,6 +18,8 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/always_contiguous_data_stream_buffer_impl.h"
 
+#include <algorithm>
+
 namespace px {
 namespace stirling {
 namespace protocols {
@@ -43,6 +45,7 @@ void AlwaysContiguousDataStreamBufferImpl::Reset() {
   chunks_.clear();
   timestamps_.clear();
   position_ = 0;
+  CloseGap();
   ShrinkToFit();
 }
 
@@ -143,6 +146,13 @@ void AlwaysContiguousDataStreamBufferImpl::Add(size_t pos, std::string_view data
     pos += oversize_amount;
   }
 
+  if (gap_position_ <= pos && pos + data.size() <= position_ &&
+      position_ - pos <= std::min(allow_before_gap_size_, capacity_ - buffer_.size())) {
+    // The data is late, but nothing behind it was removed yet. Move the head back to it.
+    buffer_.insert(0, position_ - pos, '\0');
+    position_ = pos;
+  }
+
   // Calculate physical positions (ppos) where the data would live in the physical buffer.
   ssize_t ppos_front = pos - position_;
   ssize_t ppos_back = pos + data.size() - position_;
@@ -179,6 +189,7 @@ void AlwaysContiguousDataStreamBufferImpl::Add(size_t pos, std::string_view data
     // order after this event that caused the gap.
     if (pos > EndPosition() + max_gap_size_) {
       position_ = pos - allow_before_gap_size_;
+      CloseGap();
       ppos_front = allow_before_gap_size_;
       ppos_back = allow_before_gap_size_ + data.size();
       // Delay cleaning up metadata until after adding the new chunk, so that `CleanupMetadata`'s
@@ -399,6 +410,9 @@ void AlwaysContiguousDataStreamBufferImpl::RemovePrefix(ssize_t n) {
 
   buffer_.erase(0, n);
   position_ += n;
+  if (n > 0) {
+    CloseGap();
+  }
 
   CleanupMetadata();
 }

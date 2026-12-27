@@ -17,6 +17,7 @@
  */
 
 #include <gflags/gflags.h>
+#include <type_traits>
 #include <utility>
 
 #include "src/stirling/source_connectors/socket_tracer/data_stream.h"
@@ -33,7 +34,9 @@ DEFINE_uint32(
 DEFINE_uint32(datastream_buffer_allow_before_gap_size,
               gflags::Uint32FromEnv("PL_DATASTREAM_BUFFER_ALLOW_BEFORE_GAP_SIZE", 1 * 1024 * 1024),
               "After a PL_DATASTREAM_BUFFER_MAX_GAP_SIZE gap occurs, we allow for this amount of "
-              "data to come in before (byte position wise) the event that caused the large gap.");
+              "data to come in before (byte position wise) the event that caused the large gap. "
+              "It is also how far before the head of the buffer late data is still taken; with 0, "
+              "late data is ignored.");
 
 DEFINE_uint32(buffer_resync_duration_secs, 5,
               "The duration, in seconds, after which a buffer resync will happen if there has been "
@@ -59,8 +62,9 @@ void DataStream::AddData(std::unique_ptr<SocketDataEvent> event) {
 // ProcessBytesToFrames() processes the raw data in the DataStream to extract parsed frames.
 //
 // It considers contiguous events from the head of the stream. Any missing events in the sequence
-// are treated as lost forever; it is not expected that these events arrive in a subsequent
-// iteration due to the way BPF capture works.
+// are treated as lost, but can still arrive in a subsequent iteration: the perf buffers of the CPUs
+// are read one after the other, so a later event can be read before an earlier one. Such an event
+// is still parsed if nothing behind it was consumed, except for PostgreSQL.
 //
 // If a gap (missing event) in the stream occurs, it is skipped over, and the next sequence
 // of contiguous events are processed. Note that the sequence of contiguous events are parsed
@@ -75,6 +79,14 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
 
   // TODO(oazizi): Convert to ECHECK once we have more confidence.
   LOG_IF(WARNING, IsEOS()) << "DataStream reaches EOS, no more data to process.";
+
+  // If the unparsed data of the last iteration is still at the head, then nothing arrived for the
+  // gap before it.
+  if (unparsed_begin_ <= data_buffer_.position() && data_buffer_.position() < unparsed_end_) {
+    data_buffer_.RemovePrefix(unparsed_end_ - data_buffer_.position());
+  }
+  unparsed_begin_ = 0;
+  unparsed_end_ = 0;
 
   const size_t orig_pos = data_buffer_.position();
 
@@ -98,6 +110,11 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
   //                 new events, because we have hit the threshold to attempt a stream recovery.
   //                 Used for the first iteration only.
 
+  // PostgreSQL has no message IDs, and its requests are matched with responses by their order only.
+  // A late request whose response was already dropped would get the response to the next request,
+  // and so would all requests after it.
+  constexpr bool kIgnoreLateEvents = std::is_same_v<TFrameType, protocols::pgsql::RegularMessage>;
+
   // We appear to be stuck with an an unparsable sequence of events blocking the head.
   bool attempt_sync = IsSyncRequired();
 
@@ -117,10 +134,13 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
         protocols::ParseFrames(type, &data_buffer_, &typed_messages, IsSyncRequired(), state);
     if (contiguous_bytes != data_buffer_.size()) {
       // We weren't able to submit all bytes, which means we ran into a missing event.
-      // We don't expect missing events to arrive in the future, so just cut our losses.
       // Drop all events up to this point, and then try to resume.
       data_buffer_.RemovePrefix(contiguous_bytes);
       data_buffer_.Trim();
+      if (kIgnoreLateEvents || parse_result.end_position != contiguous_bytes) {
+        // In the second case, the missing events continue a frame whose beginning was just dropped.
+        data_buffer_.CloseGap();
+      }
 
       keep_processing = (parse_result.state != ParseState::kEOS);
     } else {
@@ -161,7 +181,12 @@ void DataStream::ProcessBytesToFrames(message_type_t type, TStateType* state) {
     // Alternative is to find the next frame boundary, rather than discarding all data.
 
     // TODO(oazizi): A dedicated data_buffer_.Flush() implementation would be more efficient.
-    data_buffer_.RemovePrefix(data_buffer_.size());
+    if (data_buffer_.HasOpenGap()) {
+      unparsed_begin_ = data_buffer_.position();
+      unparsed_end_ = unparsed_begin_ + data_buffer_.size();
+    } else {
+      data_buffer_.RemovePrefix(data_buffer_.size());
+    }
     UpdateLastProgressTime();
   }
 

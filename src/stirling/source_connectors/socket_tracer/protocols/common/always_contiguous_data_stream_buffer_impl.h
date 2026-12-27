@@ -45,6 +45,12 @@ class AlwaysContiguousDataStreamBufferImpl : public DataStreamBufferImpl {
 
   void Trim() override;
 
+  bool HasOpenGap() const override {
+    return gap_position_ < position_ && allow_before_gap_size_ > 0;
+  }
+
+  void CloseGap() override { gap_position_ = position_; }
+
   size_t size() const override { return buffer_.size(); }
 
   size_t capacity() const override { return buffer_.capacity(); }
@@ -90,6 +96,9 @@ class AlwaysContiguousDataStreamBufferImpl : public DataStreamBufferImpl {
   // Logical position of data stream buffer.
   // In other words, the position of buffer_[0].
   size_t position_ = 0;
+
+  // Logical position of the open gap that ends at position_, or position_ if there is none.
+  size_t gap_position_ = 0;
 
   // Buffer where all data is stored.
   // TODO(oazizi): Investigate buffer that is better suited to the rolling buffer (slinky) model.

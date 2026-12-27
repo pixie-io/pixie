@@ -18,7 +18,16 @@
 
 #include "src/stirling/source_connectors/socket_tracer/protocols/common/data_stream_buffer.h"
 
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "src/common/testing/testing.h"
+#include "src/stirling/source_connectors/socket_tracer/protocols/common/always_contiguous_data_stream_buffer_impl.h"
 
 namespace px {
 namespace stirling {
@@ -277,6 +286,246 @@ TEST_P(DataStreamBufferTest, LargeGap) {
     stream_buffer.Add(100 - kAllowBeforeGapSize, "allow", 19);
     EXPECT_EQ(stream_buffer.Head(), "allow");
   }
+}
+
+TEST(OpenGapTest, TakesLateDataUntilDataBehindItIsRemoved) {
+  AlwaysContiguousDataStreamBufferImpl buffer(64, 64, 16);
+  EXPECT_FALSE(buffer.HasOpenGap());
+
+  buffer.Add(20, "klmn", 20);
+  EXPECT_EQ(buffer.Head(), "");
+  buffer.Trim();
+  EXPECT_TRUE(buffer.HasOpenGap());
+  EXPECT_EQ(buffer.Head(), "klmn");
+  EXPECT_EQ(buffer.position(), 20);
+
+  // Removing nothing does not close the gap.
+  buffer.RemovePrefix(0);
+  EXPECT_TRUE(buffer.HasOpenGap());
+
+  buffer.Add(16, "gh", 16);
+  EXPECT_EQ(buffer.position(), 16);
+  EXPECT_EQ(buffer.size(), 8);
+  EXPECT_EQ(buffer.Head(), "gh");
+  buffer.Add(18, "ij", 18);
+  EXPECT_EQ(buffer.Head(), "ghijklmn");
+  EXPECT_OK_AND_EQ(buffer.GetTimestamp(16), 16);
+  EXPECT_OK_AND_EQ(buffer.GetTimestamp(19), 18);
+  EXPECT_OK_AND_EQ(buffer.GetTimestamp(20), 20);
+  EXPECT_NOT_OK(buffer.GetTimestamp(15));
+
+  buffer.RemovePrefix(1);
+  EXPECT_FALSE(buffer.HasOpenGap());
+  buffer.Add(14, "ef", 14);
+  EXPECT_EQ(buffer.position(), 17);
+  EXPECT_EQ(buffer.Head(), "hijklmn");
+}
+
+TEST(OpenGapTest, BeginsBehindWhatWasRemoved) {
+  AlwaysContiguousDataStreamBufferImpl buffer(64, 64, 16);
+  buffer.Add(0, "abcd", 0);
+  buffer.Add(8, "ijkl", 8);
+  buffer.RemovePrefix(4);
+  buffer.Trim();
+
+  // This overlaps with what was removed.
+  buffer.Add(3, "de", 3);
+  EXPECT_EQ(buffer.Head(), "ijkl");
+  EXPECT_EQ(buffer.position(), 8);
+
+  buffer.Add(4, "efgh", 4);
+  EXPECT_EQ(buffer.Head(), "efghijkl");
+}
+
+TEST(OpenGapTest, CanBeClosed) {
+  AlwaysContiguousDataStreamBufferImpl buffer(64, 64, 16);
+  buffer.Add(8, "ijkl", 8);
+  buffer.Trim();
+  buffer.CloseGap();
+  EXPECT_FALSE(buffer.HasOpenGap());
+  buffer.Add(4, "efgh", 4);
+  EXPECT_EQ(buffer.Head(), "ijkl");
+
+  buffer.Reset();
+  EXPECT_FALSE(buffer.HasOpenGap());
+  buffer.Add(2, "cd", 2);
+  buffer.Trim();
+  EXPECT_TRUE(buffer.HasOpenGap());
+}
+
+TEST(OpenGapTest, IsNeverOpenIfNoLateDataIsAllowed) {
+  AlwaysContiguousDataStreamBufferImpl buffer(64, 64, 0);
+  buffer.Add(8, "ijkl", 8);
+  buffer.Trim();
+  EXPECT_FALSE(buffer.HasOpenGap());
+  buffer.Add(4, "efgh", 4);
+  EXPECT_EQ(buffer.Head(), "ijkl");
+  EXPECT_EQ(buffer.position(), 8);
+}
+
+TEST(OpenGapTest, IsClosedByALargeGap) {
+  constexpr size_t kMaxGapSize = 32;
+  constexpr size_t kAllowBeforeGapSize = 16;
+  AlwaysContiguousDataStreamBufferImpl buffer(256, kMaxGapSize, kAllowBeforeGapSize);
+  buffer.Add(8, "ijkl", 8);
+  buffer.Trim();
+  EXPECT_TRUE(buffer.HasOpenGap());
+
+  buffer.Add(100, "abcd", 100);
+  EXPECT_FALSE(buffer.HasOpenGap());
+  EXPECT_EQ(buffer.position(), 100 - kAllowBeforeGapSize);
+  buffer.Add(80, "wxyz", 80);
+  EXPECT_EQ(buffer.position(), 100 - kAllowBeforeGapSize);
+  buffer.Add(96, "wxyz", 96);
+  buffer.Trim();
+  EXPECT_EQ(buffer.Head(), "wxyzabcd");
+}
+
+TEST(OpenGapTest, TakesNoMoreThanFits) {
+  constexpr size_t kCapacity = 16;
+  constexpr size_t kAllowBeforeGapSize = 8;
+  for (size_t head_size = 1; head_size <= kCapacity; ++head_size) {
+    for (size_t late_pos = 0; late_pos < 32; ++late_pos) {
+      AlwaysContiguousDataStreamBufferImpl buffer(kCapacity, 64, kAllowBeforeGapSize);
+      const std::string head(head_size, 'h');
+      buffer.Add(32, "h", 32);
+      buffer.Trim();
+      buffer.Add(33, head.substr(1), 33);
+      buffer.Add(late_pos, "l", late_pos);
+
+      const size_t distance = 32 - late_pos;
+      const bool fits = distance <= kAllowBeforeGapSize && head_size + distance <= kCapacity;
+      EXPECT_EQ(buffer.position(), fits ? late_pos : 32) << head_size << " " << late_pos;
+      EXPECT_EQ(buffer.size(), head_size + (fits ? distance : 0)) << head_size << " " << late_pos;
+      EXPECT_EQ(buffer.Head(), !fits           ? head
+                               : distance == 1 ? "l" + head
+                                               : "l")
+          << head_size << " " << late_pos;
+    }
+  }
+}
+
+// What the buffer should hold, byte by byte.
+class ModelBuffer {
+ public:
+  explicit ModelBuffer(size_t allow_before_gap_size)
+      : allow_before_gap_size_(allow_before_gap_size) {}
+
+  void Add(size_t pos, std::string_view data, uint64_t timestamp) {
+    if (pos < position_) {
+      if (pos < gap_position_ || position_ - pos > allow_before_gap_size_) {
+        return;
+      }
+      position_ = pos;
+    }
+    for (char c : data) {
+      bytes_[pos++] = {c, timestamp};
+    }
+  }
+
+  std::string Head() const {
+    std::string head;
+    for (auto iter = bytes_.find(position_ + head.size()); iter != bytes_.end();
+         iter = bytes_.find(position_ + head.size())) {
+      head.push_back(iter->second.first);
+    }
+    return head;
+  }
+
+  void RemovePrefix(size_t n) {
+    bytes_.erase(bytes_.begin(), bytes_.lower_bound(position_ + n));
+    position_ += n;
+    if (n > 0) {
+      gap_position_ = position_;
+    }
+  }
+
+  void Trim() { position_ = bytes_.empty() ? position_ : bytes_.begin()->first; }
+  void CloseGap() { gap_position_ = position_; }
+  bool HasOpenGap() const { return gap_position_ < position_; }
+  size_t position() const { return position_; }
+  size_t size() const { return bytes_.empty() ? 0 : bytes_.rbegin()->first + 1 - position_; }
+  const std::map<size_t, std::pair<char, uint64_t>>& bytes() const { return bytes_; }
+
+ private:
+  const size_t allow_before_gap_size_;
+  size_t position_ = 0;
+  size_t gap_position_ = 0;
+  std::map<size_t, std::pair<char, uint64_t>> bytes_;
+};
+
+TEST(OpenGapTest, HoldsWhatTheModelHolds) {
+  constexpr int kNumStreams = 5000;
+  constexpr size_t kAllowBeforeGapSize = 20;
+  constexpr uint64_t kNoTimestamp = std::numeric_limits<uint64_t>::max();
+  int num_late = 0;
+  for (int seed = 0; seed < kNumStreams; ++seed) {
+    std::mt19937 rng(seed);
+    auto uniform = [&](size_t min, size_t max) {
+      return std::uniform_int_distribution<size_t>(min, max)(rng);
+    };
+
+    // The events of a stream, close to the order in which they were sent.
+    std::vector<std::pair<size_t, std::string>> events;
+    for (size_t pos = uniform(0, 30), i = 0; i < 30; ++i) {
+      std::string data(uniform(1, 9), '\0');
+      std::generate(data.begin(), data.end(), [&] { return uniform('a', 'z'); });
+      events.emplace_back(pos, data);
+      pos += data.size();
+    }
+    for (size_t i = 0; i < events.size(); ++i) {
+      std::swap(events[i], events[uniform(i, std::min(i + 6, events.size() - 1))]);
+    }
+
+    AlwaysContiguousDataStreamBufferImpl buffer(4096, 4096, kAllowBeforeGapSize);
+    ModelBuffer model(kAllowBeforeGapSize);
+    for (const auto& [pos, data] : events) {
+      if (uniform(0, 9) > 0) {
+        const size_t position = model.position();
+        buffer.Add(pos, data, pos);
+        model.Add(pos, data, pos);
+        num_late += model.position() < position;
+      }
+      switch (uniform(0, 7)) {
+        case 0:
+          buffer.Trim();
+          model.Trim();
+          break;
+        case 1: {
+          const size_t n = uniform(0, model.Head().size());
+          buffer.RemovePrefix(n);
+          model.RemovePrefix(n);
+          break;
+        }
+        case 2:
+          // What the parser does at a gap.
+          buffer.RemovePrefix(model.Head().size());
+          buffer.Trim();
+          model.RemovePrefix(model.Head().size());
+          model.Trim();
+          break;
+        case 3:
+          if (uniform(0, 3) == 0) {
+            buffer.CloseGap();
+            model.CloseGap();
+          }
+          break;
+        default:
+          break;
+      }
+
+      ASSERT_EQ(buffer.Head(), model.Head()) << "seed " << seed << " pos " << pos;
+      ASSERT_EQ(buffer.position(), model.position()) << "seed " << seed << " pos " << pos;
+      ASSERT_EQ(buffer.size(), model.size()) << "seed " << seed << " pos " << pos;
+      ASSERT_EQ(buffer.empty(), model.size() == 0) << "seed " << seed << " pos " << pos;
+      ASSERT_EQ(buffer.HasOpenGap(), model.HasOpenGap()) << "seed " << seed << " pos " << pos;
+      for (const auto& [byte_pos, byte] : model.bytes()) {
+        ASSERT_EQ(buffer.GetTimestamp(byte_pos).ValueOr(kNoTimestamp), byte.second)
+            << "seed " << seed << " pos " << byte_pos;
+      }
+    }
+  }
+  EXPECT_GT(num_late, kNumStreams / 10);
 }
 
 INSTANTIATE_TEST_SUITE_P(DataStreamBufferImplTest, DataStreamBufferTest,
