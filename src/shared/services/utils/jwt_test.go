@@ -210,3 +210,25 @@ func TestTokenToProto_FailNoAudience(t *testing.T) {
 	_, err = utils.TokenToProto(token)
 	assert.Error(t, err)
 }
+
+func TestParseToken_ToleratesInterNodeClockSkew(t *testing.T) {
+	futureNow := time.Now().Add(15 * time.Second).Unix()
+	claims := &jwtpb.JWTClaims{
+		Audience:  "vizier",
+		ExpiresAt: futureNow + 600,
+		IssuedAt:  futureNow,
+		NotBefore: futureNow,
+		Issuer:    "PL",
+		Subject:   "kelvin",
+		Scopes:    []string{"service"},
+		CustomClaims: &jwtpb.JWTClaims_ServiceClaims{
+			ServiceClaims: &jwtpb.ServiceJWTClaims{ServiceID: "kelvin"},
+		},
+	}
+	signed, err := utils.SignJWTClaims(claims, "cluster-secret")
+	require.NoError(t, err)
+
+	parsed, err := utils.ParseToken(signed, "cluster-secret", "vizier")
+	require.NoError(t, err)
+	assert.Equal(t, "kelvin", parsed.Subject())
+}
