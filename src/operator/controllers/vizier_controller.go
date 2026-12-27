@@ -791,8 +791,12 @@ func updateResourceConfiguration(resource *k8s.Resource, vz *v1alpha1.Vizier) er
 	addKeyValueMapToResource("labels", vz.Spec.Pod.Labels, resource.Object.Object)
 	addKeyValueMapToResource("annotations", vz.Spec.Pod.Annotations, resource.Object.Object)
 	updateResourceRequirements(vz.Spec.Pod.Resources, resource.Object.Object)
-	updatePodSpec(vz.Spec.Pod.NodeSelector, vz.Spec.Pod.Tolerations, vz.Spec.Pod.SecurityContext, resource.Object.Object)
-	return nil
+	return updatePodSpec(
+		vz.Spec.Pod.NodeSelector,
+		vz.Spec.Pod.Tolerations,
+		vz.Spec.Pod.SecurityContext,
+		resource.Object.Object,
+	)
 }
 
 func convertResourceType(originalLst v1.ResourceList) *vizierconfigpb.ResourceList {
@@ -983,7 +987,12 @@ func convertTolerations(tolerations []v1.Toleration) []*vizierconfigpb.Toleratio
 	return castedTolerations
 }
 
-func updatePodSpec(nodeSelector map[string]string, tolerations []v1.Toleration, securityCtx *v1alpha1.PodSecurityContext, res map[string]interface{}) {
+func updatePodSpec(
+	nodeSelector map[string]string,
+	tolerations []v1.Toleration,
+	securityCtx *v1alpha1.PodSecurityContext,
+	res map[string]interface{},
+) error {
 	kind, kOk := res["kind"].(string)
 
 	podSpec := make(map[string]interface{})
@@ -1009,16 +1018,31 @@ func updatePodSpec(nodeSelector map[string]string, tolerations []v1.Toleration, 
 		podSpec["nodeSelector"] = castedNodeSelector
 	}
 
-	podSpec["tolerations"] = tolerations
+	if len(tolerations) == 0 {
+		// Assign an untyped nil rather than a typed ([]v1.Toleration)(nil) so
+		// unstructured.DeepCopy does not panic while JSON serialization stays
+		// byte-identical ("tolerations":null).
+		podSpec["tolerations"] = nil
+	} else {
+		unstructuredTolerations := make([]interface{}, 0, len(tolerations))
+		for i := range tolerations {
+			t, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&tolerations[i])
+			if err != nil {
+				return fmt.Errorf("failed to convert toleration to unstructured object: %w", err)
+			}
+			unstructuredTolerations = append(unstructuredTolerations, t)
+		}
+		podSpec["tolerations"] = unstructuredTolerations
+	}
 
 	// Add securityContext only if enabled.
 	if securityCtx == nil || !securityCtx.Enabled {
-		return
+		return nil
 	}
 	sc, ok, err := unstructured.NestedFieldNoCopy(res, "spec", "template", "spec", "securityContext")
 	if ok && err == nil {
 		if scCast, castOk := sc.(map[string]interface{}); castOk && len(scCast) > 0 {
-			return // A security context is already specified, we should use that one.
+			return nil // A security context is already specified, we should use that one.
 		}
 	}
 
@@ -1034,6 +1058,7 @@ func updatePodSpec(nodeSelector map[string]string, tolerations []v1.Toleration, 
 	}
 
 	podSpec["securityContext"] = sCtx
+	return nil
 }
 
 func waitForCluster(clientset *kubernetes.Clientset, namespace string) error {
