@@ -91,12 +91,34 @@ func (s *server) SayHelloBidirStreaming(stream pb.StreamingGreeter_SayHelloBidir
 	}
 }
 
+// wrappedConn embeds the connection that it wraps, like the connections of cmux do.
+type wrappedConn struct {
+	net.Conn
+}
+
+type wrappedListener struct {
+	net.Listener
+	wrappers int
+}
+
+func (l wrappedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < l.wrappers; i++ {
+		conn = &wrappedConn{conn}
+	}
+	return conn, nil
+}
+
 func main() {
 	port := flag.Int("port", 50051, "The port to listen.")
 	https := flag.Bool("https", false, "Whether or not to use https")
 	cert := flag.String("cert", "", "Path to the .crt file.")
 	key := flag.String("key", "", "Path to the .key file.")
 	streaming := flag.Bool("streaming", false, "Whether or not to call streaming RPC")
+	connWrappers := flag.Int("conn_wrappers", 0, "The number of types embedding net.Conn to put around each connection.")
 
 	const keyPairBase = "src/stirling/source_connectors/socket_tracer/protocols/http2/testing/go_grpc_server"
 
@@ -120,7 +142,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to load certs: %v", err)
 		}
-		tlsConfig := &tls.Config{Certificates: []tls.Certificate{c}}
+		tlsConfig := &tls.Config{Certificates: []tls.Certificate{c}, NextProtos: []string{"h2"}}
 
 		log.Printf("Starting https server on port : %s cert: %s key: %s", portStr, certFile, keyFile)
 		lis, err = tls.Listen("tcp", portStr, tlsConfig)
@@ -134,6 +156,10 @@ func main() {
 	}
 
 	fmt.Print(lis.Addr().(*net.TCPAddr).Port)
+
+	if *connWrappers > 0 {
+		lis = wrappedListener{lis, *connWrappers}
+	}
 
 	s := grpc.NewServer()
 
